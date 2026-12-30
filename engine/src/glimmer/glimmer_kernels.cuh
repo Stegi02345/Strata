@@ -8447,6 +8447,7 @@ __global__ void __launch_bounds__(kBlock) k_residual_rmsnorm_q8_1_vec4(
     __shared__ float warp_sum_b[kWarps];
     __shared__ float warp_sum_r[kWarps];
     float4 reg[kMaxV4];
+    float4 reg_r[kMaxV4], reg_pw[kMaxV4], reg_nw[kMaxV4]; // loaded up front, so the kernel waits for memory once
 
     pdl::wait();
     pdl::trigger();
@@ -8458,6 +8459,9 @@ __global__ void __launch_bounds__(kBlock) k_residual_rmsnorm_q8_1_vec4(
         const int idx = tid + k * kBlock;
         if (idx < n4) {
             const float4 b = pdl::ld_act(br4 + idx);
+            reg_r[k] = pdl::ld_act(rr4 + idx);
+            reg_pw[k] = __ldg(pw4 + idx);
+            reg_nw[k] = __ldg(nw4 + idx);
             reg[k] = b;
             bsum = fmaf(b.x, b.x, fmaf(b.y, b.y, fmaf(b.z, b.z, fmaf(b.w, b.w, bsum))));
         }
@@ -8482,8 +8486,8 @@ __global__ void __launch_bounds__(kBlock) k_residual_rmsnorm_q8_1_vec4(
     for (int k = 0; k < kMaxV4; ++k) {
         const int idx = tid + k * kBlock;
         if (idx < n4) {
-            const float4 r = pdl::ld_act(rr4 + idx);
-            const float4 pw = __ldg(pw4 + idx);
+            const float4 r = reg_r[k];
+            const float4 pw = reg_pw[k];
             const float4 b = reg[k];
             const float4 u = make_float4(fmaf(b.x * binv, pw.x, r.x),
                                          fmaf(b.y * binv, pw.y, r.y),
@@ -8513,7 +8517,7 @@ __global__ void __launch_bounds__(kBlock) k_residual_rmsnorm_q8_1_vec4(
     for (int k = 0; k < kMaxV4; ++k) {
         const int idx = tid + k * kBlock;
         if (idx < n4) {
-            const float4 nw = __ldg(nw4 + idx);
+            const float4 nw = reg_nw[k];
             const float4 u = reg[k];
             const float4 v = make_float4(u.x * rinv * nw.x, u.y * rinv * nw.y,
                                          u.z * rinv * nw.z, u.w * rinv * nw.w);
