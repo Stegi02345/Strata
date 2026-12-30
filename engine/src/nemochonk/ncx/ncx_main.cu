@@ -351,6 +351,7 @@ struct Layer {
     bf16* gate = nullptr;
     float* router_bias = nullptr;
     bf16 *down = nullptr, *up = nullptr, *latent_norm = nullptr;
+    int8_t *down_q = nullptr, *up_q = nullptr;  // NCX_LATENT_Q8: the Q8_0 weights instead of down / up (layout: ncx_latq8_sm86.cuh)
     QLin sh_w1, sh_w2;
 };
 
@@ -1421,6 +1422,30 @@ struct Engine {
             CK(cudaStreamSynchronize(st));
         }
         return d;
+    }
+    // latent projection [N,K]: the Q8_0 weights of the GGUF as int8[N * K] + fp16 scales (Ampere, NCX_LATENT_Q8=0 turns it off), else w = BF16
+    void up_latent(const std::string& name, int N, int K, bf16*& w, int8_t*& wq) {
+        const ncx::Tensor* t = need(name);
+        static const bool on = !std::getenv("NCX_LATENT_Q8") || std::atoi(std::getenv("NCX_LATENT_Q8")) != 0;
+        if (!on || t->code != ncx::C_Q8_0 || t->numel() != (int64_t)N * K || peer_dev >= 0 || use_fuse2 || !ncx::route_tail_sm86_ok(H, LAT, TOPK)) { w = up_bf16(name, N, K); return; }
+        const size_t n = (size_t)N * K;
+        std::vector<uint8_t> v(n / 32 * 34);
+        const uint8_t* src = P->ptr(*t);
+        for (size_t b = 0; b < n / 32; ++b) { std::memcpy(&v[n + b * 2], src + b * 34, 2); std::memcpy(&v[b * 32], src + b * 34 + 2, 32); }
+        wq = dalloc<int8_t>(v.size(), &bytes_trunk);
+        CK(cudaMemcpy(wq, v.data(), v.size(), cudaMemcpyHostToDevice));
+        wscratch_elems = std::max(wscratch_elems, n);
+        static bool said = false;
+        if (!said) { said = true; std::fprintf(stderr, "[ncx] latent projections: kept as Q8_0 (NCX_LATENT_Q8)\n"); }
+    }
+    // y[M,N] = x[M,K] W^T from the Q8_0 weights; false (nothing launched) when the layer holds BF16. Up to 8 rows give the bits of the fused one-row kernels
+    bool lat_q8(const bf16* x, const int8_t* wq, bf16* y, int M, int N, int K) {
+        if (!wq) return false;
+        if (M <= 8) { ncx::launch_latq8_rows(wq, x, M, N, K, y, st); return true; }
+        if (!d_wscratch) d_wscratch = dalloc<bf16>(wscratch_elems);
+        ncx::launch_latq8_bf16(wq, N, K, d_wscratch, st);
+        bf16_linear(x, d_wscratch, y, M, N, K);
+        return true;
     }
     float* up_f32(const std::string& name, int64_t n) {
         const ncx::Tensor* t = need(name);
@@ -2683,8 +2708,8 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
                 l.sc_norm = up_bf16(p + "shortcut_moe_pre_norm.weight", 1, H);
                 l.gate = up_bf16(p + "gate.weight", NEXP, H);
                 l.router_bias = up_f32(p + "router_biases", NEXP);
-                l.down = up_bf16(p + "routed_expert_down_proj.weight", LAT, H);
-                l.up = up_bf16(p + "routed_expert_up_proj.weight", H, LAT);
+                up_latent(p + "routed_expert_down_proj.weight", LAT, H, l.down, l.down_q);
+                up_latent(p + "routed_expert_up_proj.weight", H, LAT, l.up, l.up_q);
                 l.latent_norm = tensor(p + "routed_expert_norm.weight") ? up_bf16(p + "routed_expert_norm.weight", 1, LAT) : ones768;
                 l.sh_w1 = up_q(p + "shared_experts.w1.weight", IDIM, H);
                 l.sh_w2 = up_q(p + "shared_experts.w2.weight", H, IDIM);
@@ -2709,8 +2734,8 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
             if (l.ffn == 2) {
                 addq(l.sh_w1); addq(l.sh_w2);
                 l.pf.emplace_back(l.gate, (size_t)NEXP * H * 2);
-                l.pf.emplace_back(l.down, (size_t)LAT * H * 2);
-                l.pf.emplace_back(l.up, (size_t)H * LAT * 2);
+                if (l.down_q) l.pf.emplace_back(l.down_q, (size_t)LAT * H / 32 * 34); else l.pf.emplace_back(l.down, (size_t)LAT * H * 2);
+                if (l.up_q) l.pf.emplace_back(l.up_q, (size_t)H * LAT / 32 * 34); else l.pf.emplace_back(l.up, (size_t)H * LAT * 2);
             }
         }
         L.push_back(l);
@@ -5528,7 +5553,7 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
             nc_wide_read_rmsnorm(d_streams, l.sc_read, l.sc_norm, d_shortcut, Tc, H, R, EPS, st, pack.is_gguf, nullptr);
             nc_bf16_linear_f32(cb, d_shortcut, l.gate, d_router, Tc, NEXP, H, st);
             nc_moe_router_topk(d_router, l.router_bias, d_lm_ids + (size_t)off * TOPK, d_lm_wts + (size_t)off * TOPK, Tc, NEXP, TOPK, ROUTED_SCALE, true, st);
-            nc_bf16_linear(cb, d_shortcut, l.down, d_lm_latent + (size_t)off * LAT, Tc, LAT, H, st);
+            if (!lat_q8(d_shortcut, l.down_q, d_lm_latent + (size_t)off * LAT, Tc, LAT, H)) nc_bf16_linear(cb, d_shortcut, l.down, d_lm_latent + (size_t)off * LAT, Tc, LAT, H, st);
             if (l.mixer) {
                 nc_wide_read_rmsnorm(d_streams, l.a_read, l.attn_norm, d_normed, Tc, H, R, EPS, st, pack.is_gguf, nullptr);
                 if (l.mixer == 1) {
@@ -5624,7 +5649,7 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
             d_streams = d_lm_streams + (size_t)off * R * H;
             ncx::launch_f64_to_bf16(d_lm_zacc + (size_t)off * LAT, d_zroute, (size_t)Tc * LAT, st);
             nc_rmsnorm_bf16(d_zroute, l.latent_norm, d_znorm, Tc, LAT, EPS, st);
-            nc_bf16_linear(cb, d_znorm, l.up, d_routed_out, Tc, H, LAT, st);
+            if (!lat_q8(d_znorm, l.up_q, d_routed_out, Tc, H, LAT)) nc_bf16_linear(cb, d_znorm, l.up, d_routed_out, Tc, H, LAT, st);
             nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, Tc, H, R, EPS, st, pack.is_gguf, nullptr);
             qlin(l.sh_w1, d_ffn_in, Tc, d_shared_inter);
             qlin_act(l.sh_w2, d_shared_inter, Tc, d_shared_out);
@@ -7329,7 +7354,7 @@ void Engine::forward(const int* ids, int T) {
         if (fr_) nc_rmsnorm_up_fused(d_zroute, l.latent_norm, l.up, d_routed_out, H, EPS, st);
         else if (!(dbgp & 16)) {
             nc_rmsnorm_bf16(d_zroute, l.latent_norm, d_znorm, T, LAT, EPS, st);
-            bf16_linear(d_znorm, l.up, d_routed_out, T, H, LAT);
+            if (!lat_q8(d_znorm, l.up_q, d_routed_out, T, H, LAT)) bf16_linear(d_znorm, l.up, d_routed_out, T, H, LAT);
         }
     };
     const bool direct_pin_ok = tier.direct_pin && T <= 8 && !pp_on && !peer && taps_dir.empty() && !sub_cb;
@@ -7462,7 +7487,7 @@ void Engine::forward(const int* ids, int T) {
             if (r86 && cache_bias > 0.0f && d_tab_all && fs_ids && cpool && cpu_experts_on && (cpu_max_pinned > 0 || cpu_max_pageable > 0)) {  // the condition of pp.posted
                 tab_flush(l.moe_slot);
                 front86 = ncx::launch_route_front_sm86(d_streams, l.sc_read, l.sc_norm, l.gate, l.down, l.router_bias, d_tab_all + (size_t)l.moe_slot * NEXP, cache_bias, ROUTED_SCALE, EPS,
-                                                       H, LAT, NEXP, TOPK, d_router, d_latent, d_topk_ids, d_topk_wts, (int*)fs_ids_dev, fs_lat_dev, fs_dev, fs_ids_seq + 1, st);
+                                                       H, LAT, NEXP, TOPK, d_router, d_latent, d_topk_ids, d_topk_wts, (int*)fs_ids_dev, fs_lat_dev, fs_dev, fs_ids_seq + 1, st, l.down_q);
                 if (front86) ++fs_ids_seq;
             }
             fr = fuse_decode_ok(T) && !(dbgp & 16);
@@ -7500,7 +7525,7 @@ void Engine::forward(const int* ids, int T) {
                 CK(cudaEventRecord(ev_da, st));
                 std::swap(st, st3);
                 CK(cudaStreamWaitEvent(st, ev_da, 0));
-                bf16_linear(d_shortcut, l.down, d_latent, T, LAT, H);
+                if (!lat_q8(d_shortcut, l.down_q, d_latent, T, LAT, H)) bf16_linear(d_shortcut, l.down, d_latent, T, LAT, H);
                 CK(cudaEventRecord(ev_db, st));
                 std::swap(st, st3);
             }
@@ -7539,7 +7564,7 @@ void Engine::forward(const int* ids, int T) {
             pmark("moe_router");
             if (sub_cb) { sub_cb("shortcut", d_shortcut, (size_t)T * H * 2); sub_cb("router_f32", d_router, (size_t)T * NEXP * 4); sub_cb("topk_ids", d_topk_ids, (size_t)T * TOPK * 4); sub_cb("topk_wts", d_topk_wts, (size_t)T * TOPK * 4); }
             if (dpar) CK(cudaStreamWaitEvent(st, ev_db, 0));
-            else if (!fr && !front86 && !(dbgp & 16)) bf16_linear(d_shortcut, l.down, d_latent, T, LAT, H);
+            else if (!fr && !front86 && !(dbgp & 16) && !lat_q8(d_shortcut, l.down_q, d_latent, T, LAT, H)) bf16_linear(d_shortcut, l.down, d_latent, T, LAT, H);
             if (peer) {
                 peer->dispatch(l.moe_slot, T, d_topk_ids, d_topk_wts, d_latent, CLAMP, st);  // GPU1 starts now, finish() below joins it
                 if (!tier.full) run_moe_pool(l, T);
@@ -7659,7 +7684,7 @@ void Engine::forward(const int* ids, int T) {
                 ncx::launch_scatter_rows_dyn(d_ycpu_m, d_cpidx_m, fs_dev + 32, TOPK, xs.y, st);
                 ncx::launch_expert_combine(xs.y, d_topk_wts, T, TOPK, d_zroute, st);
                 nc_rmsnorm_bf16(d_zroute, l.latent_norm, d_znorm, T, LAT, EPS, st);
-                bf16_linear(d_znorm, l.up, d_routed_out, T, H, LAT);
+                if (!lat_q8(d_znorm, l.up_q, d_routed_out, T, H, LAT)) bf16_linear(d_znorm, l.up, d_routed_out, T, H, LAT);
                 pmark("moe_norm_up");
             } else if (defer_pool) {  // routed tail: the copies issued before the mixer have had the mixer + shared expert to finish
                 run_moe_pool(l, T, 3);  // wait for the router ids (the mixer + shared expert are queued), classify, start the copies / CPU experts
@@ -7668,17 +7693,17 @@ void Engine::forward(const int* ids, int T) {
                 if (T <= 8) run_moe_pool(l, T, 2);  // one launch of the resident + promoted experts after the copies, CPU experts, combine (a prefill chunk did all of it in phase 3)
                 hts(5);
                 pmark(pp.cjobs.empty() ? "comb_hit" : (pp.cjobs.size() == 1 ? "comb_miss1" : (pp.cjobs.size() == 2 ? "comb_miss2" : "comb_miss3+")));
-                if (tail86) ncx::launch_route_up_sm86(d_znorm, l.up, d_shared_out, l.f_write, l.f_ret, d_streams, st);
+                if (tail86) ncx::launch_route_up_sm86(d_znorm, l.up, d_shared_out, l.f_write, l.f_ret, d_streams, st, l.up_q);
                 else {
                 nc_rmsnorm_bf16(d_zroute, l.latent_norm, d_znorm, T, LAT, EPS, st);
-                bf16_linear(d_znorm, l.up, d_routed_out, T, H, LAT);
+                if (!lat_q8(d_znorm, l.up_q, d_routed_out, T, H, LAT)) bf16_linear(d_znorm, l.up, d_routed_out, T, H, LAT);
                 }
                 pmark("moe_norm_up");
             }
             if (peer) {
                 peer->finish(l.moe_slot, T, d_topk_ids, d_topk_wts, xs, d_zroute, st);
                 nc_rmsnorm_bf16(d_zroute, l.latent_norm, d_znorm, T, LAT, EPS, st);
-                bf16_linear(d_znorm, l.up, d_routed_out, T, H, LAT);
+                if (!lat_q8(d_znorm, l.up_q, d_routed_out, T, H, LAT)) bf16_linear(d_znorm, l.up, d_routed_out, T, H, LAT);
                 if (sub_cb && peer_pool) {
                     sub_cb("latent", d_latent, (size_t)T * LAT * 2);
                     sub_cb("zroute", d_zroute, (size_t)T * LAT * 2);

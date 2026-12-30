@@ -258,11 +258,12 @@ __global__ void __launch_bounds__(RB * 32) k_up(const __nv_bfloat16* __restrict_
 }
 
 }  // namespace route86
+#include "ncx_latq8_sm86.cuh"  // the same with the Q8_0 weights of the latent projections (down_q / up_q below)
 
 // false: not this card / shape / setting, the caller keeps the separate launches
 bool launch_route_front_sm86(const float* streams, const float* read_param, const __nv_bfloat16* norm_w, const __nv_bfloat16* gate, const __nv_bfloat16* down,
                              const float* bias, const ExpDesc* tab_layer, float cache_bias, float routed_scale, float eps, int H, int L, int E, int K,
-                             float* router, __nv_bfloat16* latent, int32_t* ids, float* wts, int* h_ids, void* h_lat, void* flag, uint32_t seq, cudaStream_t st) {
+                             float* router, __nv_bfloat16* latent, int32_t* ids, float* wts, int* h_ids, void* h_lat, void* flag, uint32_t seq, cudaStream_t st, const int8_t* down_q) {
     static const bool keep = std::getenv("NCX_CACHE_BIAS_KEEP") && std::atoi(std::getenv("NCX_CACHE_BIAS_KEEP")) > 0;
     if (H != 3072 || L != 768 || E != 512 || K != 10 || keep || !gin86::is_ampere()) return false;
     static int* count = nullptr;
@@ -274,20 +275,24 @@ bool launch_route_front_sm86(const float* streams, const float* read_param, cons
     }
     const route86::Front a{streams, read_param, norm_w, gate, down, router, latent, bias, tab_layer, cache_bias, routed_scale, eps, ids, wts, count,
                            h_ids, (uint32_t*)h_lat, (volatile uint32_t*)flag, seq};
-    route86::k_front<16, 3><<<(E + L) / 16, 512, 0, st>>>(a);
+    if (down_q) latq8::k_front<16, 3><<<(E + L) / 16, 512, 0, st>>>(a, down_q);
+    else route86::k_front<16, 3><<<(E + L) / 16, 512, 0, st>>>(a);
     return true;
 }
 bool route_tail_sm86_ok(int H, int L, int K) { return H == 3072 && L == 768 && K == 10 && gin86::is_ampere(); }
 void launch_route_mix_sm86(const float* y, const float* wts, const float* cpu_rows, const int* cpu_idx, int n, const __nv_bfloat16* norm_w, __nv_bfloat16* out, float eps, cudaStream_t st) {
     route86::k_mix<<<1, 256, 0, st>>>(y, wts, cpu_rows, cpu_idx, n, norm_w, out, eps);
 }
-void launch_route_up_sm86(const __nv_bfloat16* zn, const __nv_bfloat16* up, const __nv_bfloat16* add, const float* wp, const float* rp, float* streams, cudaStream_t st) {
-    route86::k_up<16><<<3072 / 16, 512, 0, st>>>(zn, up, add, wp, rp, streams);
+void launch_route_up_sm86(const __nv_bfloat16* zn, const __nv_bfloat16* up, const __nv_bfloat16* add, const float* wp, const float* rp, float* streams, cudaStream_t st, const int8_t* up_q) {
+    if (up_q) latq8::k_up<16><<<3072 / 16, 512, 0, st>>>(zn, up_q, add, wp, rp, streams);
+    else route86::k_up<16><<<3072 / 16, 512, 0, st>>>(zn, up, add, wp, rp, streams);
 }
 #else
 bool launch_route_front_sm86(const float*, const float*, const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, const float*, const ExpDesc*, float, float, float, int, int, int, int,
-                             float*, __nv_bfloat16*, int32_t*, float*, int*, void*, void*, uint32_t, cudaStream_t) { return false; }
+                             float*, __nv_bfloat16*, int32_t*, float*, int*, void*, void*, uint32_t, cudaStream_t, const int8_t*) { return false; }
 bool route_tail_sm86_ok(int, int, int) { return false; }
 void launch_route_mix_sm86(const float*, const float*, const float*, const int*, int, const __nv_bfloat16*, __nv_bfloat16*, float, cudaStream_t) {}
-void launch_route_up_sm86(const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, const float*, const float*, float*, cudaStream_t) {}
+void launch_route_up_sm86(const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, const float*, const float*, float*, cudaStream_t, const int8_t*) {}
+void launch_latq8_rows(const int8_t*, const __nv_bfloat16*, int, int, int, __nv_bfloat16*, cudaStream_t) {}
+void launch_latq8_bf16(const int8_t*, int, int, __nv_bfloat16*, cudaStream_t) {}
 #endif
