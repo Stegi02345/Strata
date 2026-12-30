@@ -2142,6 +2142,23 @@ struct Engine {
         ab_last = t; ab_b0 = ab_bat; ab_e0 = (long)tier.cpu_expert_calls; ab_f0 = (long)(tier.fetch_bytes >> 10);
     }
     long ab_bat = 0, ab_b0 = 0, ab_e0 = 0, ab_f0 = 0;
+    std::vector<std::vector<int>> cls_slots;  // hot slots by capacity, ascending slot index
+    std::vector<uint32_t> cls_cap;
+    size_t cls_n = 0;
+    const std::vector<int>* cls_find(uint32_t cap) {
+        if (cls_n != (size_t)tier.nhot) {
+            cls_slots.clear(); cls_cap.clear(); cls_n = (size_t)tier.nhot;
+            for (int s = 0; s < tier.nhot; ++s) {
+                const uint32_t c = tier.slot_cap[(size_t)s];
+                size_t i = 0;
+                while (i < cls_cap.size() && cls_cap[i] != c) ++i;
+                if (i == cls_cap.size()) { cls_cap.push_back(c); cls_slots.emplace_back(); }
+                cls_slots[i].push_back(s);
+            }
+        }
+        for (size_t i = 0; i < cls_cap.size(); ++i) if (cls_cap[i] == cap) return &cls_slots[i];
+        return nullptr;
+    }
     // NCX_TLOG=<file> (diagnostics): per MoE layer of decode tokens 200..399 the card clock at: start, ids posted, experts queued, before combine, after the write; host clock at: queue start, kick, ids seen, served
     struct TL2 { uint64_t c[5]; double h[5]; int slot, miss; };
     const char* tlog = std::getenv("NCX_TLOG");
@@ -5734,6 +5751,26 @@ int Engine::pick_victim(const std::vector<char>& protect, bool hot_region, uint3
 
 // Heat-density victim selection (lowest heat / slab_bytes among unprotected hot slots, tie-broken by LRU).
 int Engine::pick_victim_heat(const std::vector<char>& protect, uint32_t need) {
+    if (const std::vector<int>* cl = opt(16) ? cls_find(need) : nullptr) {  // same choice as the scan below: a slot of exactly this size wins over any larger one
+        for (int pass = keep_homeless ? 0 : 1; pass < 2; ++pass) {
+            int best = -1; double bs = 1e30; uint64_t bl = ~0ull;
+            for (int s : *cl) {
+                if (s >= tier.nhot_active) break;
+                if (protect[(size_t)s]) continue;
+                if ((size_t)s < slot_promo_gen.size() && slot_promo_gen[(size_t)s] == promo_gen) continue;
+                const int gv = tier.slot_g[(size_t)s];
+                const double sc = gv < 0 ? -1.0 : (double)tier.heat[(size_t)gv] / (double)std::max<uint32_t>(1u, pack.experts[(size_t)gv].bytes);
+                const uint64_t lu = tier.last[(size_t)s];
+                if (!(sc < bs || (sc == bs && lu < bl))) continue;
+                if (pass == 0 && gv >= 0 && source_home(gv) == HOME_PACK) continue;
+                bs = sc; bl = lu; best = s;
+            }
+            if (best >= 0) return best;
+            if (pass == 0) {  // no exact slot with a RAM copy: the full scan decides (it may take a larger slot first)
+                break;
+            }
+        }
+    }
     auto scan = [&](bool skip_homeless) -> int {
         int best = -1, best_any = -1;
         double bs = 1e30, bs_any = 1e30;
