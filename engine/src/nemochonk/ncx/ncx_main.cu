@@ -986,6 +986,12 @@ struct Engine {
         _mm_pause();
 #endif
     }
+    bool pred_log = std::getenv("NCX_PRED_LOG") != nullptr;
+    bf16* pl_short = nullptr; float* pl_router = nullptr; int32_t* pl_ids = nullptr; float* pl_wts = nullptr;
+    int32_t pl_h[16] = {}, pl_prev[16] = {};
+    float pl_hw[16] = {}, pl_prevw[16] = {};
+    int pl_slot = -1, pl_have = -1;
+    long pl_n = 0, pl_miss = 0, pl_hit = 0, pl_pred = 0, pl_same = 0, pl_nm = 0, pl_all = 0;
     void learn_init();
     void learn_apply();
     void learn_merge();
@@ -6015,6 +6021,33 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     std::vector<int>& cpair = pp.cpair;
     cjobs.clear();
     cpair.clear();
+    if (pred_log && T == 1 && pl_have == l.moe_slot) {
+        int pn = 0, hit = 0;
+        static FILE* const pf = std::getenv("NCX_PRED_FILE") ? std::fopen(std::getenv("NCX_PRED_FILE"), "wb") : nullptr;
+        if (pf) {
+            int32_t rec[71]; rec[0] = l.moe_slot;
+            for (int k = 0; k < TOPK; ++k) {
+                const int gp = base_g + pl_prev[k], gt = base_g + h_ids[k];
+                rec[1 + k] = pl_prev[k]; std::memcpy(&rec[11 + k], &pl_prevw[k], 4);
+                rec[21 + k] = tier.res[(size_t)gp] >= 0; rec[31 + k] = source_home(gp) == HOME_PINNED;
+                rec[41 + k] = h_ids[k]; rec[51 + k] = tier.res[(size_t)gt] >= 0; rec[61 + k] = (int32_t)pack.experts[(size_t)gp].bytes;
+            }
+            std::fwrite(rec, 4, 71, pf);
+            if (pl_n % 500 == 0) std::fflush(pf);
+        }
+        for (int k = 0; k < TOPK; ++k) {
+            const int e = pl_prev[k], rs = tier.res[(size_t)(base_g + e)];
+            const bool miss = std::find(cpu_list.begin(), cpu_list.end(), e) != cpu_list.end();
+            if (miss) { ++pn; ++hit; } else if (rs < 0) ++pn;
+            if (!by_e[(size_t)e].empty()) ++pl_same;
+        }
+        ++pl_n; pl_miss += (long)cpu_list.size(); pl_pred += pn; pl_hit += hit;
+        if (!cpu_list.empty()) { ++pl_nm; if (hit == (int)cpu_list.size()) ++pl_all; }
+        if (pl_n % 2000 == 0) std::fprintf(stderr, "[pred] layers %ld: top-10 overlap %.3f | missing %ld, of these predicted %ld (%.3f) | predicted non-resident %ld (precision %.3f) | layers with a miss %ld, all of them predicted %ld\n",
+            pl_n, pl_same / (10.0 * pl_n), pl_miss, pl_hit, pl_hit / std::max(1.0, (double)pl_miss), pl_pred, pl_hit / std::max(1.0, (double)pl_pred), pl_nm, pl_all);
+    }
+    static const bool probe_nocpu = std::getenv("NCX_PROBE_NOCPU") != nullptr;  // timing probe only (wrong tokens): missing experts cost nothing = the upper bound
+    if (probe_nocpu && decode_like) cpu_list.clear();
     if (!cpu_list.empty()) {
         for (int i = 0; i < T * LAT; ++i) h_zf[(size_t)i] = bf2f_host(h_lat[(size_t)i]);
         for (int e : cpu_list) {
@@ -6887,6 +6920,7 @@ void Engine::forward(const int* ids, int T) {
         if (need_refresh) refresh_sm120_overlap_tables();
     }
     auto run_layer = [&](Layer& l) {
+        if (pred_log && l.ffn == 2) { std::memcpy(pl_prev, pl_h, sizeof(pl_h)); std::memcpy(pl_prevw, pl_hw, sizeof(pl_hw)); pl_have = pl_slot; }
         auto route_topk = [&](cudaStream_t st_cur) {
             if (l.moe_slot == 0) learn_now = !learn_file.empty() && T <= 8 && !pp_on && !peer && (learn_step++ & 7) == 0;
             if (learn_now) {
@@ -7033,6 +7067,21 @@ void Engine::forward(const int* ids, int T) {
             bf16_linear(d_shortcut, l.gate, d_router, T, NEXP, H);
             if (!layer_ov) route_topk(st);
             }
+            }
+            if (pred_log && T == 1 && !pp_on && !peer) {  // NCX_PRED_LOG: how well does the next layer's router, fed with this layer's input, name the missing experts? (measurement only)
+                Layer* nl = nullptr;
+                for (size_t q = (size_t)(&l - L.data()) + 1; q < L.size(); ++q) if (L[q].ffn == 2) { nl = &L[q]; break; }
+                if (nl) {
+                    if (!pl_short) { CK(cudaMalloc(&pl_short, H * 2)); CK(cudaMalloc(&pl_router, NEXP * 4)); CK(cudaMalloc(&pl_ids, TOPK * 4)); CK(cudaMalloc(&pl_wts, TOPK * 4)); }
+                    nc_wide_read_rmsnorm(d_streams, nl->sc_read, nl->sc_norm, pl_short, 1, H, R, EPS, st, pack.is_gguf, nullptr);
+                    bf16_linear(pl_short, nl->gate, pl_router, 1, NEXP, H);
+                    if (cache_bias > 0.0f && d_tab_all) ncx::launch_biased_router_topk(pl_router, nl->router_bias, d_tab_all + (size_t)nl->moe_slot * NEXP, nullptr, cache_bias, pl_ids, pl_wts, 1, NEXP, TOPK, ROUTED_SCALE, st);
+                    else nc_moe_router_topk(pl_router, nl->router_bias, pl_ids, pl_wts, 1, NEXP, TOPK, ROUTED_SCALE, true, st);
+                    CK(cudaMemcpyAsync(pl_h, pl_ids, TOPK * 4, cudaMemcpyDeviceToHost, st));
+                    CK(cudaMemcpyAsync(pl_hw, pl_wts, TOPK * 4, cudaMemcpyDeviceToHost, st));
+                    CK(cudaStreamSynchronize(st));
+                    pl_slot = nl->moe_slot;
+                } else pl_slot = -1;
             }
             pmark("moe_router");
             if (sub_cb) { sub_cb("shortcut", d_shortcut, (size_t)T * H * 2); sub_cb("router_f32", d_router, (size_t)T * NEXP * 4); sub_cb("topk_ids", d_topk_ids, (size_t)T * TOPK * 4); sub_cb("topk_wts", d_topk_wts, (size_t)T * TOPK * 4); }
