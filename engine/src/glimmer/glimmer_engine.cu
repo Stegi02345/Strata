@@ -459,6 +459,7 @@ inline size_t kv_row_bytes_for_mode(KvMode m, int n_kv, int head_dim) noexcept {
 
 inline int width_to_graph_idx(int W) noexcept {
     switch (W) {
+        case 24: return 7;
         case 1:  return 0;
         case 2:  return 1;
         case 4:  return 2;
@@ -1442,7 +1443,7 @@ struct BatchSlotRuntime {
 struct GlimmerEngine::Impl {
     static constexpr int kMaxDraft = 16;
     static constexpr int kMaxSoloVerify = 64;   // Wide-64 linear suffix max verify width
-    static constexpr int kGraphWidthCount = 7;  // W in {1, 2, 4, 8, 16, 32, 64}
+    static constexpr int kGraphWidthCount = 8;  // W in {1, 2, 4, 8, 16, 32, 64, 24}
     static constexpr int kBatchBucketCount = 7; // B in {1, 2, 4, 8, 16, 32, 64}
 
     GlimmerEngineOptions options;
