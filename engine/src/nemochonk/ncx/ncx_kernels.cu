@@ -1471,6 +1471,7 @@ void launch_slice_out_h_f32(const __half* c, int M, int nn, int N, int n0, float
 #include "ncx_pp_trunk.cuh"
 #include "ncx_gin_sm86.cuh"  // Ampere: GDP input projection for raw IQ weights (decode + prefill)
 #include "ncx_gemv_sm86.cuh"  // Ampere: LM head + shared expert for raw IQ weights (decode, one row)
+#include "ncx_dense_sm86.cuh"  // Ampere: dense FFN (Q8_0) and GDP output projection (decode, one row)
 #include "ncx_pp_trunk_dp4a.cuh"
 #include "ncx_qsub_trunk.cuh"
 #include "ncx_hip_trunk.cuh"
@@ -2663,6 +2664,32 @@ bool launch_shared_sm86(int c1, const uint8_t* r1, int N1, int K1, int c2, const
     return gemv86::launch_pair(c1, r1, N1, K1, c2, r2, N2, K2, x, cs, mid, y, st);
 #endif
 }
+
+#if defined(STRATA_USE_HIP)
+bool dense_to_columns(int, const uint8_t*, uint8_t*, int, int, cudaStream_t) { return false; }
+bool launch_dense_sm86(int, const uint8_t*, int, int, const uint8_t*, const __nv_bfloat16*, float, __nv_bfloat16*, cudaStream_t) { return false; }
+void launch_dense_col_rows(const uint8_t*, const __nv_bfloat16*, int, bool, float, __nv_bfloat16*, cudaStream_t) {}
+void launch_dense_col_bf16(const uint8_t*, __nv_bfloat16*, cudaStream_t) {}
+void launch_dense_col_q8_64(const uint8_t*, int8_t*, float*, cudaStream_t) {}
+bool launch_wo_sm86(int, const uint8_t*, const __nv_bfloat16*, int, int, __nv_bfloat16*, cudaStream_t) { return false; }
+#else
+bool dense_to_columns(int code, const uint8_t* raw, uint8_t* dst, int N, int K, cudaStream_t st) { return dense86::to_columns(code, raw, dst, N, K, st); }
+bool launch_dense_sm86(int c1, const uint8_t* w1, int N1, int K1, const uint8_t* w2col, const __nv_bfloat16* x, float cs, __nv_bfloat16* y, cudaStream_t st) {
+    return dense86::launch_pair(c1, w1, N1, K1, w2col, x, cs, y, st);
+}
+void launch_dense_col_rows(const uint8_t* col, const __nv_bfloat16* x, int M, bool act, float cs, __nv_bfloat16* y, cudaStream_t st) {
+    dense86::launch_rows(col, x, M, act, cs, y, st);
+}
+void launch_dense_col_bf16(const uint8_t* col, __nv_bfloat16* out, cudaStream_t st) {
+    dense86::k_decode<false><<<dim3(dense86::KD / 64, dense86::NT), 128, 0, st>>>(col, out, nullptr, nullptr);
+}
+void launch_dense_col_q8_64(const uint8_t* col, int8_t* wq, float* wsc, cudaStream_t st) {
+    dense86::k_decode<true><<<dim3(dense86::KD / 64, dense86::NT), 128, 0, st>>>(col, nullptr, wq, wsc);
+}
+bool launch_wo_sm86(int code, const uint8_t* raw, const __nv_bfloat16* x, int N, int K, __nv_bfloat16* y, cudaStream_t st) {
+    return dense86::launch_wo(code, raw, x, N, K, y, st);
+}
+#endif
 
 void launch_gdp_in_iq6(const int codes[4], const uint8_t* const raws[4], const int ns[4],
                        const __nv_bfloat16* w_decay, int n_decay, const __nv_bfloat16* w_beta, int n_beta,

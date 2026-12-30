@@ -281,6 +281,13 @@ void launch_gemv_iq_bf16(int code, const uint8_t* raw, const __nv_bfloat16* x, i
 void launch_gemv_iq_f32(int code, const uint8_t* raw, const __nv_bfloat16* x, int M, int N, int K, float* y, cudaStream_t st);
 // Ampere, one row; false = not this card / format / shape (nothing launched)
 bool launch_head_sm86(int code, const uint8_t* raw, const __nv_bfloat16* x, int N, int K, float* y, cudaStream_t st);
+// dense FFN, Ampere (ncx_dense_sm86.cuh): w2 kept by columns; launch_dense_col_* are the other ways to use that layout
+bool dense_to_columns(int code, const uint8_t* raw, uint8_t* dst, int N, int K, cudaStream_t st);
+bool launch_dense_sm86(int c1, const uint8_t* w1, int N1, int K1, const uint8_t* w2col, const __nv_bfloat16* x, float cs, __nv_bfloat16* y, cudaStream_t st);
+void launch_dense_col_rows(const uint8_t* col, const __nv_bfloat16* x, int M, bool act, float cs, __nv_bfloat16* y, cudaStream_t st);
+void launch_dense_col_bf16(const uint8_t* col, __nv_bfloat16* out, cudaStream_t st);
+void launch_dense_col_q8_64(const uint8_t* col, int8_t* wq, float* wsc, cudaStream_t st);
+bool launch_wo_sm86(int code, const uint8_t* raw, const __nv_bfloat16* x, int N, int K, __nv_bfloat16* y, cudaStream_t st);
 bool launch_shared_sm86(int c1, const uint8_t* r1, int N1, int K1, int c2, const uint8_t* r2, int N2, int K2, const __nv_bfloat16* x, float cs,
                         __nv_bfloat16* mid, __nv_bfloat16* y, cudaStream_t st);
 void launch_gdp_in_iq6(const int codes[4], const uint8_t* const raws[4], const int ns[4],

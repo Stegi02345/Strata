@@ -308,6 +308,7 @@ struct QLin {
     uint16_t* sd = nullptr;   // S4_K / S3_K: fp16 D[N,K/256]
     uint32_t* su = nullptr;   // S4_K / S3_K: u8x4[N,K/256]
     bf16* bf = nullptr;
+    uint8_t* col = nullptr;   // dense w2 by columns (ncx_dense_sm86.cuh); raw is null then, except under NCX_AB
     bool is_qsub() const { return code == ncx::C_S4_K || code == ncx::C_S3_K || code == ncx::C_MXFP4; }
     bool is_iq() const { return ncx::code_is_gguf_iq(code); }
 };
@@ -1655,7 +1656,8 @@ struct Engine {
         int8_t* wq = reinterpret_cast<int8_t*>(d_wscratch);
         const size_t sc_off = (((size_t)w.N * (size_t)w.K) + 255u) & ~size_t{255};
         float* wsc = reinterpret_cast<float*>(wq + sc_off);
-        ncx::launch_decode_iq_to_q8_64(w.code, w.raw, w.N, w.K, wq, wsc, st);
+        if (!w.raw) ncx::launch_dense_col_q8_64(w.col, wq, wsc, st);
+        else ncx::launch_decode_iq_to_q8_64(w.code, w.raw, w.N, w.K, wq, wsc, st);
         ncx::launch_pp_gemm_bf16(wq, wsc, x, M, w.N, w.K, false, act, CLAMP, y, st);
         return true;
 #endif
@@ -1665,6 +1667,8 @@ struct Engine {
         if (w.bf) { bf16_linear(x, w.bf, y, M, w.N, w.K); return; }
         if (w.is_iq()) {
             if (M <= 8) {
+                if (!w.raw) { ncx::launch_dense_col_rows(w.col, x, M, false, CLAMP, y, st); return; }
+                if (M == 1 && w.K == DG && opt(524288) && ncx::launch_wo_sm86(w.code, w.raw, x, w.N, w.K, y, st)) return;  // gdp.wo
                 if (sm120_iq_single_on && (M == 1 || M == 4 || M == 8) &&
                     ncx::sm120::launch_iq_single_bf16(w.code, w.raw, x, M, w.N, w.K, false, CLAMP, y, st)) return;
                 ncx::launch_gemv_iq_bf16(w.code, w.raw, x, M, w.N, w.K, false, CLAMP, y, st);
@@ -1675,7 +1679,8 @@ struct Engine {
             if (qlin_iq_int8(w, x, M, false, y)) return;
             if (!d_wscratch) d_wscratch = dalloc<bf16>(std::max<size_t>(wscratch_elems, (size_t)w.N * w.K));
             if (trunk_f16(w, x, M, y, nullptr, d_wscratch)) return;
-            ncx::launch_decode_bf16(w.code, w.raw, w.N, w.K, false, nullptr, d_wscratch, st);
+            if (!w.raw) ncx::launch_dense_col_bf16(w.col, d_wscratch, st);
+            else ncx::launch_decode_bf16(w.code, w.raw, w.N, w.K, false, nullptr, d_wscratch, st);
             bf16_linear(x, d_wscratch, y, M, w.N, w.K);
             return;
         }
@@ -1717,6 +1722,7 @@ struct Engine {
     void qlin_act(const QLin& w, bf16* x, int M, bf16* y) {
         if (w.is_iq()) {
             if (M <= 8) {
+                if (!w.raw) { ncx::launch_dense_col_rows(w.col, x, M, true, CLAMP, y, st); return; }
                 if (sm120_iq_single_on && (M == 1 || M == 4 || M == 8) &&
                     ncx::sm120::launch_iq_single_bf16(w.code, w.raw, x, M, w.N, w.K, true, CLAMP, y, st)) return;
                 ncx::launch_gemv_iq_bf16(w.code, w.raw, x, M, w.N, w.K, true, CLAMP, y, st);
@@ -1790,6 +1796,24 @@ struct Engine {
         return T == 1 && opt(512) && l.sh_w1.is_iq() && l.sh_w2.is_iq() &&
                ncx::launch_shared_sm86(l.sh_w1.code, l.sh_w1.raw, l.sh_w1.N, l.sh_w1.K, l.sh_w2.code, l.sh_w2.raw, l.sh_w2.N, l.sh_w2.K,
                                        d_ffn_in, CLAMP, d_shared_inter, d_shared_out, st);
+    }
+    // the same for the dense FFN layers, Q8_0 in this model (NCX_OPT 524288, also gdp.wo in qlin)
+    bool dense_sm86(const Layer& l, int T) {
+        return T == 1 && l.d_w2.col && opt(524288) &&
+               ncx::launch_dense_sm86(l.d_w1.code, l.d_w1.raw, l.d_w1.N, l.d_w1.K, l.d_w2.col, d_ffn_in, CLAMP, d_ffn_out, st);
+    }
+    // dense w2: raw rows -> columns, in place (no extra card memory). Under NCX_AB=524288 both layouts stay (40 MB more per layer)
+    void dense_columns(QLin& w) {
+        if (!opt(524288) || !w.raw || w.code != ncx::C_Q8_0) return;
+        const size_t nb = (size_t)ncx::matrix_bytes(w.code, (uint64_t)w.N, (uint64_t)w.K);
+        const bool both = (ab_mask & 524288) != 0;
+        ensure_stage(nb);
+        CK(cudaMemcpyAsync(d_stage, w.raw, nb, cudaMemcpyDeviceToDevice, st));
+        uint8_t* dst = both ? dalloc<uint8_t>(nb, &bytes_trunk) : w.raw;
+        if (!ncx::dense_to_columns(w.code, d_stage, dst, w.N, w.K, st)) return;
+        CK(cudaStreamSynchronize(st));
+        w.col = dst;
+        if (!both) w.raw = nullptr;
     }
     // y[M,N] (float) = W x[M,K]
     void qlin_f32(const QLin& w, const bf16* x, int M, float* y) {
@@ -2615,6 +2639,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
                 l.ffn = 1;
                 l.d_w1 = up_q(p + "ffn.ffn.w1.weight", 12288, H);
                 l.d_w2 = up_q(p + "ffn.ffn.w2.weight", H, 12288);
+                dense_columns(l.d_w2);
             } else {
                 l.ffn = 2;
                 l.moe_slot = moe_slot++;
@@ -2632,7 +2657,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
         {   // L2 warm-up ranges (sp-trunk)
             auto addq = [&](const QLin& w) {
                 if (w.q) { l.pf.emplace_back(w.q, (size_t)w.N * w.K); l.pf.emplace_back(w.sc, (size_t)w.N * w.K / 64 * 4); }
-                else if (w.is_iq()) { l.pf.emplace_back(w.raw, (size_t)ncx::matrix_bytes(w.code, (uint64_t)w.N, (uint64_t)w.K)); }
+                else if (w.is_iq()) { l.pf.emplace_back(w.raw ? w.raw : w.col, (size_t)ncx::matrix_bytes(w.code, (uint64_t)w.N, (uint64_t)w.K)); }
                 else if (w.code == ncx::C_S4_K) { l.pf.emplace_back(w.raw, (size_t)w.N * w.K / 2); l.pf.emplace_back(w.sd, (size_t)w.N * w.K / 256 * 2); l.pf.emplace_back(w.su, (size_t)w.N * w.K / 256 * 4); }
                 else if (w.code == ncx::C_S3_K) { l.pf.emplace_back(w.raw, (size_t)w.N * w.K / 4); l.pf.emplace_back(w.hi, (size_t)w.N * w.K / 8); l.pf.emplace_back(w.sd, (size_t)w.N * w.K / 256 * 2); l.pf.emplace_back(w.su, (size_t)w.N * w.K / 256 * 4); }
                 else if (w.code == ncx::C_MXFP4) { l.pf.emplace_back(w.raw, (size_t)w.N * w.K / 2); l.pf.emplace_back(w.hi, (size_t)w.N * w.K / 32); }
@@ -7502,13 +7527,17 @@ void Engine::forward(const int* ids, int T) {
         hts(2);
         if (l.ffn == 1) {
             if (!ffn_in_ready) nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, T, H, R, EPS, st, pack.is_gguf, nullptr);
-            qlin(l.d_w1, d_ffn_in, T, d_dense_inter);
             const bool fuse_dact = (T <= 8 && !l.d_w2.bf && !sub_cb);
+            const bool d86 = fuse_dact && dense_sm86(l, T);
+            if (!d86) qlin(l.d_w1, d_ffn_in, T, d_dense_inter);
             if (!fuse_dact) nc_clamped_relu2_inplace(d_dense_inter, (int64_t)T * 12288, CLAMP, st);
             if (use_wstep) {
-                if (fuse_dact) qlin_act(l.d_w2, d_dense_inter, T, d_ffn_out);
+                if (d86) {}
+                else if (fuse_dact) qlin_act(l.d_w2, d_dense_inter, T, d_ffn_out);
                 else qlin(l.d_w2, d_dense_inter, T, d_ffn_out);
                 pw = {d_ffn_out, nullptr, l.f_write, l.f_ret};
+            } else if (d86) {
+                nc_wide_write(d_streams, d_ffn_out, nullptr, l.f_write, l.f_ret, MAX_FORGET, T, H, R, st, pack.is_gguf);
             } else {
                 qlin_write(l.d_w2, d_dense_inter, T, fuse_dact, l.f_write, l.f_ret, d_ffn_out, nullptr);
             }
