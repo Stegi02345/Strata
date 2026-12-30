@@ -4152,6 +4152,18 @@ void Engine::setup_experts() {
 #endif
         }
         uint64_t budget = (uint64_t)(ram_budget_gib * 1073741824.0);
+        // NCX_RAM_ORDER=1: same experts in RAM, but the coldest non-resident ones take the pageable tier instead of the residents that are
+        // evicted and fetched again (a pageable source costs a host copy and cannot run on the card on demand)
+        if (budget > 0 && std::getenv("NCX_RAM_ORDER") && std::atoi(std::getenv("NCX_RAM_ORDER")) != 0 && std::getenv("NCX_PAGEABLE_RAM_GIB")) {
+            const uint64_t pg = (uint64_t)(std::max(0.0, std::atof(std::getenv("NCX_PAGEABLE_RAM_GIB"))) * 1073741824.0);
+            const size_t nonres = order.size() - std::min<size_t>((size_t)tier.nhot, order.size());
+            size_t a = nonres, e = nonres; uint64_t cold = 0, sum = 0;
+            while (a > 0 && cold + pack.experts[(size_t)ram_order[a - 1]].bytes <= pg) cold += pack.experts[(size_t)ram_order[--a]].bytes;
+            for (size_t i = 0; i < a; ++i) sum += pack.experts[(size_t)ram_order[i]].bytes;
+            while (e < ram_order.size() && sum + pack.experts[(size_t)ram_order[e]].bytes <= budget) sum += pack.experts[(size_t)ram_order[e++]].bytes;
+            std::rotate(ram_order.begin() + (std::ptrdiff_t)a, ram_order.begin() + (std::ptrdiff_t)nonres, ram_order.begin() + (std::ptrdiff_t)e);
+            std::fprintf(stderr, "[ncx] RAM order: %zu coldest non-resident experts (%.2f GiB) go to the pageable tier\n", nonres - a, cold / 1073741824.0);
+        }
         if (budget > 0) {
             // Back off cleanly if cudaHostAlloc / cudaMallocHost fails at the initial budget (e.g. OS pin ceiling / RLIMIT_MEMLOCK).
             uint8_t* pin = nullptr;
