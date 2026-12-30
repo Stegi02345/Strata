@@ -1149,6 +1149,7 @@ struct Engine {
     bool pool_heat = std::getenv("NCX_POOL_HEAT") != nullptr && std::atoi(std::getenv("NCX_POOL_HEAT")) != 0;  // opt-in heat-density bypass for GPU-copied misses (LRU + async_promo measured faster on 3070 & 5080)
     bool async_promo = std::getenv("NCX_ASYNC_PROMO") == nullptr || std::atoi(std::getenv("NCX_ASYNC_PROMO")) != 0;  // Qwen-Flash-Next style: compute misses on CPU in place, promote hot misses asynchronously on stc
     int heat_rows = 0;
+    float admit_heat = std::getenv("NCX_ADMIT_HEAT") ? (float)std::atof(std::getenv("NCX_ADMIT_HEAT")) : 1.5f;  // a missing expert moves to the card from this use count on
     int cpu_max_pinned = 0, cpu_max_pageable = 4, promo_budget = 2;
     float admit_margin = std::getenv("NCX_ADMIT_MARGIN") ? (float)std::atof(std::getenv("NCX_ADMIT_MARGIN")) : 1.00f;
     std::vector<cudaEvent_t> ev_promo;
@@ -5998,7 +5999,7 @@ int Engine::enqueue_async_promos(Layer& l, const std::vector<int>& candidates, s
         const int e = ranked[promo_i++];
         const int g = base_g + e;
         if (tier.res[(size_t)g] >= 0) continue;
-        if (tier.heat[(size_t)g] < 1.5f && tier.miss_heat[(size_t)g] < 2) continue;
+        if (tier.heat[(size_t)g] < admit_heat && tier.miss_heat[(size_t)g] < 2) continue;
         const uint32_t bytes_g = pack.experts[(size_t)g].bytes;
         const int s = pick_victim_heat(protect, bytes_g);
         if (s < 0) continue;
@@ -6457,7 +6458,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         bool any = false;
         for (int e : cpu_list) {
             const size_t g = (size_t)(base_g + e);
-            if (source_home((int)g) == HOME_PINNED && (tier.heat[g] >= 1.5f || tier.miss_heat[g] >= 2)) { any = true; break; }
+            if (source_home((int)g) == HOME_PINNED && (tier.heat[g] >= admit_heat || tier.miss_heat[g] >= 2)) { any = true; break; }
         }
         if (any) {
             protect_init();
