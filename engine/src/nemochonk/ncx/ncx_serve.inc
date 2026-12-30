@@ -355,23 +355,6 @@ static bool ncx_park_restore(Engine& e, const NcxParkedConv& p, const NcxCkpt& c
     return true;
 }
 
-// Tekken reserves ids < 1000 for control tokens, but only the named ones in
-// tokenizer-serve/vocab.json are ever legitimate output. The rest are unnamed
-// <SPECIAL_n> placeholders: sampling them self-reinforces into garbage, so they
-// are never samplable (sampled or greedy). Allowlist = named ids from vocab.json.
-static bool ncx_forbidden_special(int id) {
-    if (id < 0 || id >= 1000) return false;
-    switch (id) {
-        case 0: case 1: case 2: case 3: case 4: case 5: case 6: case 7: case 8:
-        case 9: case 10: case 11: case 12: case 13: case 14: case 15: case 16:
-        case 17: case 18: case 19: case 24: case 25: case 32: case 33: case 34:
-        case 35: case 36: case 37:
-            return false;
-        default:
-            return true;
-    }
-}
-
 // host sampler over the top candidates of one logits row (temperature, top_k, top_p, min_p)
 static int ncx_sample(const std::vector<float>& lg, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
     const int NC = 512;
@@ -470,13 +453,55 @@ static int ncx_sample_gpu_ptr(Engine& e, const float* d_row_logits, std::vector<
         const float offset = (top_p >= 1.0f && min_p > 0.f)
             ? minp_off
             : (min_p > 0.f ? std::min(minp_off, -16.0f * temp) : -16.0f * temp);
-        CK(cudaMemsetAsync(d_cnt, 0, sizeof(int32_t), e.st));
+        // NCX_OPT 268435456: a kernel posts count + first 256 candidates into mapped host memory, the host polls; no copy command that could queue behind expert copies
+        static uint8_t *p_h = nullptr, *p_d = nullptr;
+        static bool p_ok = false, p_init = false, p_zero = false;
+        static uint32_t p_seq = 0;
+        if (!p_init) {
+            p_init = true;
+            p_ok = cudaHostAlloc((void**)&p_h, 128 + 256 * sizeof(ncx::LogitCand), cudaHostAllocMapped) == cudaSuccess && cudaHostGetDevicePointer((void**)&p_d, p_h, 0) == cudaSuccess;
+            if (p_ok) std::memset(p_h, 0, 128); else (void)cudaGetLastError();
+        }
+        const bool post = p_ok && e.opt(268435456);
+        if (!(post && p_zero)) CK(cudaMemsetAsync(d_cnt, 0, sizeof(int32_t), e.st));
+        p_zero = false;
         ncx::launch_filter_logits(d_row_logits, VOCAB, e.d_amax_val, offset, d_cnt, d_cands, MAX_CAND, e.st,
                                   top_k, d_hist, d_cut);
+        if (post) {
+            ncx::launch_post_ids(d_cnt, 1, d_cands, 256 * 4, (int*)(p_d + 64), p_d + 128, p_d, ++p_seq, e.st);
+            CK(cudaMemsetAsync(d_cnt, 0, sizeof(int32_t), e.st));  // for the next token, while the host samples
+            p_zero = true;
+            (void)cudaStreamQuery(e.st);
+            const volatile uint32_t* f = (const volatile uint32_t*)p_h;
+            const double t0 = now_s();
+            for (unsigned n = 1; *f != p_seq; ++n) {
+                Engine::fs_pause();
+                if ((n & 1023) == 0 && now_s() - t0 > 0.05) { CK(cudaStreamSynchronize(e.st)); break; }
+            }
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (*f != p_seq) { std::fprintf(stderr, "[ncx] sampler: the candidates did not arrive\n"); std::exit(7); }
+            static bool said = false;
+            if (!said) { said = true; std::fprintf(stderr, "[ncx] sampler: candidates posted to host memory (NCX_OPT 268435456)\n"); }
+            const int pc = *(const int*)(p_h + 64);
+            if (pc > 0 && pc <= 256) { const int id = ncx_sample_cands((ncx::LogitCand*)(p_h + 128), pc, temp, top_p, min_p, top_k, rng); if (id >= 0) return id; }
+            if (pc > 256 && pc <= MAX_CAND) {
+                CK(cudaMemcpyAsync(h_cands, d_cands, (size_t)pc * sizeof(ncx::LogitCand), cudaMemcpyDeviceToHost, e.st));
+                CK(cudaStreamSynchronize(e.st));
+                const int id = ncx_sample_cands(h_cands, pc, temp, top_p, min_p, top_k, rng);
+                if (id >= 0) return id;
+            }
+            CK(cudaMemcpy(row.data(), d_row_logits, (size_t)VOCAB * 4, cudaMemcpyDeviceToHost));
+            return ncx_sample(row, temp, top_p, min_p, top_k, rng);
+        }
         CK(cudaMemcpyAsync(h_cnt, d_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost, e.st));
+        const int first = e.opt(8192) ? 256 : 0;  // the usual few candidates come with the count: one wait instead of two
+        if (first) CK(cudaMemcpyAsync(h_cands, d_cands, (size_t)first * sizeof(ncx::LogitCand), cudaMemcpyDeviceToHost, e.st));
         CK(cudaStreamSynchronize(e.st));
         const int cnt = (int)*h_cnt;
-        if (cnt > 0 && cnt <= MAX_CAND) {
+        if (cnt > 0 && cnt <= first) {
+            const int id = ncx_sample_cands(h_cands, cnt, temp, top_p, min_p, top_k, rng);
+            if (id >= 0) return id;
+        } else if (cnt > 0 && cnt <= MAX_CAND) {
             CK(cudaMemcpyAsync(h_cands, d_cands, (size_t)cnt * sizeof(ncx::LogitCand), cudaMemcpyDeviceToHost, e.st));
             CK(cudaStreamSynchronize(e.st));
             int picked = ncx_sample_cands(h_cands, cnt, temp, top_p, min_p, top_k, rng);
@@ -1043,7 +1068,10 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         // ---- prefill ----
         const int n = (int)ids.size();
         // P08: check elastic/streamed KV capacity upfront and return ERR context_memory instead of exiting the engine process.
-        if ((e.kv_elastic && !e.ensure_kv_for(n)) || (e.kv_stream_on && !e.ensure_kv_host_for(n, /*fatal=*/false))) {
+        // The room for the first tokens of the answer is taken now: growing in the middle of the answer stops the card for 20 ms and takes expert slots away.
+        static const int kv_ahead = std::getenv("NCX_KV_AHEAD") ? std::atoi(std::getenv("NCX_KV_AHEAD")) : 2048;
+        const int kv_want = (int)std::min<long long>(e.max_ctx, (long long)n + std::min<long long>(kv_ahead, std::max<long long>(0, (long long)max_new)));
+        if ((e.kv_elastic && !(kv_want > n && e.ensure_kv_for(kv_want)) && !e.ensure_kv_for(n)) || (e.kv_stream_on && !e.ensure_kv_host_for(n, /*fatal=*/false))) {
             e.reset();
             e.mtp.reset_ring(0);
             live.clear();
@@ -1268,19 +1296,11 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         // ---- decode ----
         if (!std::isfinite(temp) || temp < 0.f) temp = 0.f;
         auto pick = [&]() -> int {
-            if (temp <= 0.f) {
-                int r = e.argmax_row0();
-                if (!ncx_forbidden_special(r)) return r;
-                // Rare: argmax is an unnamed placeholder. Rescan the host row
-                // and take the best allowed token instead of the GPU argmax.
-                CK(cudaMemcpy(row.data(), e.d_logits, (size_t)VOCAB * 4, cudaMemcpyDeviceToHost));
-                int best = r; float bv = -1e30f;
-                for (int i = 0; i < VOCAB; ++i) if (!ncx_forbidden_special(i) && row[(size_t)i] > bv) { bv = row[(size_t)i]; best = i; }
-                return best;
-            }
+            if (temp <= 0.f) return ncx_allowed_argmax(e, 0, e.argmax_row0());
             return ncx_sample_gpu(e, row, temp, top_p, min_p, top_k, rng);
         };
         int next = pick();
+        e.head_ok = temp <= 1.0f && (temp <= 0.f || min_p >= 0.004f || top_p <= 0.97f);  // very unlikely words are cut by the sampler anyway
         int gen_cnt = 0;
         const char* finish = "length";
         auto hold = strata::core::slot_hold_from(hold_n, hold_id, hold_n > 0 && hold_id >= 0);
@@ -1415,7 +1435,9 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             if (e.kv_elastic && !e.ensure_kv_for(e.pos + 1)) { finish = "length"; break; }
             e.forward(&next, 1);
             live.push_back(next);
+            e.head_short = e.head_ok;
             e.logits(0, 1);
+            e.head_short = false;
             next = pick();
         }
         const double tg_ms = (now_s() - tg0) * 1000.0;
@@ -1433,6 +1455,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         if (wide_cycles)
             std::fprintf(stderr, "[ncx] E9_WIDE_VERIFY wide_cycles=%llu max_t=%d\n", wide_cycles, wide_max_t_used);
         std::fflush(stdout);
+        e.learn_merge();
     }
     rd.detach();
     return 0;

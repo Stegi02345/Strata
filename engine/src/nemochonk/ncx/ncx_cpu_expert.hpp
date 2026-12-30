@@ -37,9 +37,11 @@ public:
     // Asynchronous form: submit() starts the batch on the worker threads and returns at once (the caller can queue GPU
     // work meanwhile); wait() joins in and returns when every y is written. jobs[] and all buffers must stay valid
     // until wait(). A new submit()/run() first completes a pending batch. run() == submit() + wait().
-    void submit(const NcxCpuExpertJob* jobs, int n);
+    // gate / gate_seq: the thread that finishes the last item writes gate_seq there (a kernel on the card waits for it), before the batch counts as done.
+    void submit(const NcxCpuExpertJob* jobs, int n, volatile uint32_t* gate = nullptr, uint32_t gate_seq = 0);
     void wait();
     int threads() const;
+    double last_batch_us() const;  // submit -> last item done of the batch waited for last (diagnostics)
     const char* isa() const;  // "avx512", "avx2" or "scalar"
     // force a kernel set ("avx512", "avx2", "scalar"); returns false if the CPU lacks it. For tests.
     bool force_isa(const char* name);
@@ -53,6 +55,11 @@ public:
     // grouped and run through multi-RHS kernels that decode each weight once (default on; env NCX_CPU_GROUP=0 off).
     // Not used in int8 mode.
     void set_grouping(bool on);
+    // split: W2 in two column halves, so that its first half starts when the first half of W1 is done (default on; batches of one
+    // expert, AVX2 IQ kernels only; bit-identical results). sgn_vec: IQ2_XXS / IQ2_XS signs computed
+    // instead of loaded from a table (default on, bit-identical). Both take effect at the next submit().
+    // sb_vec: IQ1_S .. IQ3_XXS indices, signs and scales prepared per superblock (default on, bit-identical).
+    void set_opt(bool split, bool sgn_vec, bool sb_vec = true);
 
     struct Impl;
 private:

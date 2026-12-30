@@ -166,8 +166,8 @@ void rows_dot_avx2(const Tables& T, int code, const uint8_t* base, int rows, int
         if (i < nrows) rows_s3_r<1>(T, base + (size_t)(r0 + i) * rowb, rowb, nsb, x, out + i);
         return;
     }
-    if (code >= 32 && code <= 40 && (K & 255) == 0 && K <= 8192) {
-        rows_dot_iq_avx2(code, base, K, r0, nrows, x, out);
+    if (code >= iq_cpu_first() && code <= 40 && (K & 255) == 0 && K <= 8192) {
+        (iq_cpu_fast() ? rows_dot_iq_avx2_fast : rows_dot_iq_avx2)(code, base, K, r0, nrows, x, out);
         return;
     }
     rows_dot_scalar(T, code, base, rows, K, r0, nrows, x, out);
@@ -377,8 +377,8 @@ void rows_m_dispatch(const Tables& T, int code, const uint8_t* base, int rows, i
 
 void rows_dot_m_avx2(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows,
                      const float* const* xs, int M, float* const* outs) {
-    if (code >= 32 && code <= 40 && (K & 255) == 0 && K <= 8192) {
-        rows_dot_iq_m_avx2(code, base, K, r0, nrows, xs, M, outs);
+    if (code >= iq_cpu_first() && code <= 40 && (K & 255) == 0 && K <= 8192) {
+        (iq_cpu_fast() ? rows_dot_iq_m_avx2_fast : rows_dot_iq_m_avx2)(code, base, K, r0, nrows, xs, M, outs);
         return;
     }
     const bool ok = (code == DC_MX && (K & 63) == 0) || ((code == DC_E8P || code == DC_S3) && (K & 255) == 0);

@@ -16,6 +16,23 @@
 
 // Milestone 4: compact verify-input buffers + single-launch 2D-grid gdp_commit descriptors (zero ssm_hist, saves ~142-217 MiB VRAM!)
 static int g_serve_spec = 0;  // `ncx serve`: speculative decode of greedy requests (--spec 0|1, default auto)
+// PR 12029: ids < 1000 are control tokens; only the named ones of tokenizer-serve/vocab.json are legitimate output, the unnamed <SPECIAL_n> are never picked.
+static bool ncx_forbidden_special(int id) {
+    // NCX_SPECIAL_BAN: 0 = off, 1 = on (default), larger = test value: every id below it counts as forbidden
+    static const int ban = std::getenv("NCX_SPECIAL_BAN") ? std::atoi(std::getenv("NCX_SPECIAL_BAN")) : 1;
+    if (ban <= 0 || id < 0 || id >= std::max(1000, ban)) return false;
+    return !(id <= 19 || id == 24 || id == 25 || (id >= 32 && id <= 37));
+}
+// greedy pick r of logits row `row_idx`; rare: the best id is a placeholder, then the best allowed one of the whole row
+static int ncx_allowed_argmax(Engine& e, int row_idx, int r) {
+    if (!ncx_forbidden_special(r)) return r;
+    std::vector<float> row((size_t)VOCAB);
+    CK(cudaMemcpy(row.data(), e.d_logits + (size_t)row_idx * VOCAB, (size_t)VOCAB * 4, cudaMemcpyDeviceToHost));
+    int best = r; float bv = -1e30f;
+    for (int i = 0; i < VOCAB; ++i) if (!ncx_forbidden_special(i) && row[(size_t)i] > bv) { bv = row[(size_t)i]; best = i; }
+    return best;
+}
+
 static void gdp_hist_setup(Engine& e) {
     Engine::Mtp& m = e.mtp;
     if (m.d_gdp_commit) return;
@@ -441,7 +458,9 @@ struct Spec2 {
         const double q = bin_q(lb[b], look_prior(b), 4.0);
         int k = 0;
         const double r = best_k(*this, q, avail, 0.0, wcap - 1, k);
-        if (k > 0 && r > plain_rate * (1.0 + cfg.margin)) {
+        // Measured with 82K tokens: windows of 2..5 tokens cost more than the same tokens one by one (every row brings its own missing experts), only long drafts pay.
+        static const int min_k = std::getenv("NCX_SPEC_MINK") ? std::atoi(std::getenv("NCX_SPEC_MINK")) : 5;
+        if (k >= std::max(1, min_k) && r > plain_rate * (1.0 + cfg.margin)) {
             k = maybe_probe_wide(k, avail, wcap, q);
             c.src = 1; c.bin = b; c.match_len = L; c.rate = r;
             c.toks.assign(H.begin() + end + 1, H.begin() + end + 1 + k);
@@ -707,16 +726,25 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
     if (K == 0) {
         e.forward(vt.data(), 1);
         if (sampler) {
+            e.head_short = e.head_ok;
             e.logits(0, 1);
+            e.head_short = false;
             if (prepare_sampler) prepare_sampler(1);
             am[0] = sampler(0);
         } else {
+            e.head_short = e.head_ok;
             e.logits_argmax(0, 1, am);
+            e.head_short = false;
+            am[0] = ncx_allowed_argmax(e, 0, am[0]);
         }
     } else {
+        static const bool wlog = std::getenv("NCX_SPEC_WLOG") != nullptr;
+        const double wa = now_s();
+        const uint64_t wm = e.tier.misses;
         e.record_hist = true;
         e.forward(vt.data(), K + 1);
         e.record_hist = false;
+        if (wlog) { CK(cudaStreamSynchronize(e.st)); std::fprintf(stderr, "[wsplit] T %d layers %.2f missing %d\n", K + 1, 1e3 * (now_s() - wa), (int)(e.tier.misses - wm)); }
         if (sampler) {
             const int lchunk = std::max(1, std::min(e.logit_rows, 8));
             bool matched = true;
@@ -740,6 +768,8 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
             }
         } else {
             e.logits_argmax(0, K + 1, am);
+            for (int r = 0; r <= K; ++r)
+                if (ncx_forbidden_special(am[r])) { e.logits(r, 1); am[r] = ncx_allowed_argmax(e, 0, am[r]); }  // d_logits only holds the last slice of a wide window
             while (n_acc < K && am[n_acc] == chain[(size_t)n_acc]) ++n_acc;
             // an accepted draft that is an EOS ends the answer there; and no more than the budget may be committed: roll the state back to that row, so the engine state
             // (position, recurrent state) is exactly what a plain run has at the end (the EOS is never fed). The bonus is am[n_acc] == that draft.
@@ -752,6 +782,8 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
     const double ms = 1e3 * (now_s() - tv0);
     S.st.t_verify += now_s() - tv0;
     S.measured(K + 1, ms);
+    static const bool wlog = std::getenv("NCX_SPEC_WLOG") != nullptr;  // diagnostics: size, accepted drafts and time of every window
+    if (wlog && K > 0) std::fprintf(stderr, "[win] T %d acc %d ms %.2f plain %.2f match %d\n", K + 1, n_acc, ms, S.cw[1], c_look.match_len);
     // emit: accepted drafts, then the bonus
     for (int j = 0; j < n_acc && !stop; ++j) {
         if ((int)emitted.size() >= budget) { stop = true; break; }

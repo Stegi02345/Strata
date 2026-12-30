@@ -1429,6 +1429,7 @@ static void launch_gdp_prefill_fused_impl(__nv_bfloat16* d_fused, __nv_bfloat16*
         cudaDeviceGetAttribute(&s_sm_minor[dev], cudaDevAttrComputeCapabilityMinor, dev);
         cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, dev);
         s_sm_major[dev] = maj;
+        std::fprintf(stderr, "[ncx] gdp prefill scan: %s\n", (scan_mode == 4 || (scan_mode == 0 && maj == 8 && s_sm_minor[dev] == 6)) ? "right-looking (PR 11598)" : "older pair");
     }
     // the right-looking pair is the default where it was measured (sm_86); NCX_GDP_SCAN=4 selects it on any sm_80+ card, 5 the older pair
     const bool wy_rl = scan_mode == 4 || (scan_mode == 0 && s_sm_major[dev] == 8 && s_sm_minor[dev] == 6);

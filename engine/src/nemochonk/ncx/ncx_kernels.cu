@@ -925,7 +925,9 @@ void set_bw_experts(bool on) {
     g_bw_x2 = std::getenv("NCX_BW_X2") ? std::atoi(std::getenv("NCX_BW_X2")) : 1;
 #endif
 }
-void set_expert_rows(int t) { g_cur_T = t; }
+static int g_x86_c1 = 0, g_x86_c2 = 0;  // codecs of the next expert launch for ncx_exp_sm86.cuh, 0 = old kernels; used up by it
+void set_expert_rows(int t) { g_cur_T = t; g_x86_c1 = g_x86_c2 = 0; }
+void set_experts_sm86(int c1, int c2) { g_x86_c1 = c1; g_x86_c2 = c2; }
 void set_expert_shapes(int w1r, int w2p, int int8) { g_w1r = w1r; g_w2p = w2p; g_expert_int8 = int8; }
 void launch_expert_prep(const __nv_bfloat16* z, int T, ExpertScratch& sc, cudaStream_t st) {
     sc.z = z;  // the latent transform now happens inside the w1 kernel (no separate launch)
@@ -964,6 +966,19 @@ bool launch_colw2_hip(int code, const ExpDesc* tab, const uint8_t* const* colw2_
 #else
 #include "ncx_iq_experts.cuh"
 void set_iq_dedup(bool on) { iqexp::g_iq_dedup_default = on ? 1 : 0; }
+void set_iq_once(bool on) { iqexp::g_iq_once = on ? 1 : 0; }
+bool iq_once_codes_ok(int c1, int c2) { return iqexp::iq_once_code(c1) && iqexp::iq_once_code(c2); }
+void set_expert_tab_count(int n) { iqexp::g_iq_tab_experts = n; }
+// Routed-expert histogram of a prefill batch: fixed-point weights that grow with the row, so a later row counts more (half-life hl rows); integer sums = order-free
+__global__ void k_route_hist(const int* __restrict__ ids, int row0, int rows, int K, float hl, unsigned long long* __restrict__ hist) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * K) return;
+    const int row = i / K;
+    atomicAdd(&hist[ids[i]], (unsigned long long)(256.0f * exp2f((float)(row0 + row) / hl)));
+}
+void launch_route_hist(const int* ids, int row0, int rows, int K, float hl, unsigned long long* hist, cudaStream_t st) {
+    k_route_hist<<<(rows * K + 255) / 256, 256, 0, st>>>(ids, row0, rows, K, hl, hist);
+}
 void prealloc_verify_scratch() { (void)iqexp::ensure_vbuf(); }
 #endif
 bool reserve_expert_verify() {
@@ -1493,6 +1508,23 @@ void launch_slice_out_h_f32(const __half* c, int M, int nn, int N, int n0, float
 }
 #endif
 #include "ncx_pp_trunk.cuh"
+#include "ncx_gin_sm86.cuh"  // Ampere: GDP input projection for raw IQ weights (decode + prefill)
+#include "ncx_gemv_sm86.cuh"  // Ampere: LM head + shared expert for raw IQ weights (decode, one row)
+#include "ncx_headsel_sm86.cuh"  // Ampere: LM head with preselection (decode, one row)
+#include "ncx_dense_sm86.cuh"  // Ampere: dense FFN (Q8_0) and GDP output projection (decode, one row)
+#include "ncx_exp_sm86.cuh"  // Ampere: routed experts, w1 + w2 in one launch (decode, one row)
+#if defined(STRATA_USE_HIP)
+namespace iqexp { bool launch_single_sm86(const ExpDesc*, const int*, const int*, int, int, float, ExpertScratch&, int, cudaStream_t) { return false; } }
+#else
+bool launch_gate_expert_sm86(int c1, int c2, int K10, float cs, const ExpertScratch& sc, const void* gate, uint32_t gseq, long long limit, void* late, const void* hd, cudaStream_t st) {
+    return exp86::launch_gate(c1, c2, K10, cs, sc.z, sc.aq, sc.y, gate, gseq, limit, late, hd, st);
+}
+namespace iqexp {
+bool launch_single_sm86(const ExpDesc* tab, const int* d_ids, const int* d_pairs, int np, int K10, float clamp_scale, ExpertScratch& sc, int dev, cudaStream_t st) {
+    return exp86::launch(tab, d_ids, d_pairs, np, K10, clamp_scale, sc.z, sc.aq, sc.y, dev, st);
+}
+}  // namespace iqexp
+#endif
 #include "ncx_pp_trunk_dp4a.cuh"
 #include "ncx_qsub_trunk.cuh"
 #include "ncx_hip_trunk.cuh"
@@ -1680,6 +1712,44 @@ __global__ void k_scatter_rows(const float* __restrict__ src, const int* __restr
     if (r >= n) return;
     for (int j = threadIdx.x; j < 768; j += blockDim.x) y[(size_t)pidx[r] * 768 + j] = src[(size_t)r * 768 + j];
 }
+// fast hand-over: ids + latent into mapped host memory, then the sequence number the host polls
+__global__ void k_post_ids(const int* __restrict__ ids, int P, const uint32_t* __restrict__ lat, int nw, int* __restrict__ h_ids, uint32_t* __restrict__ h_lat,
+                           volatile uint32_t* flag, uint32_t seq) {
+    for (int i = threadIdx.x; i < P; i += blockDim.x) h_ids[i] = ids[i];
+    for (int i = threadIdx.x; i < nw; i += blockDim.x) h_lat[i] = lat[i];
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) *flag = seq;
+}
+void launch_post_ids(const int* ids, int P, const void* lat, int n_bf16, int* h_ids, void* h_lat, void* flag, uint32_t seq, cudaStream_t st) {
+    k_post_ids<<<1, 256, 0, st>>>(ids, P, (const uint32_t*)lat, n_bf16 / 2, h_ids, (uint32_t*)h_lat, (volatile uint32_t*)flag, seq);
+}
+// holds the stream until the CPU has written its sequence number; gives up after about 10^9 clocks (0.5 s) so a stalled host can never hang the card
+__global__ void k_wait_flag(const volatile uint32_t* flag, uint32_t seq, long long limit, volatile uint32_t* late) {
+    const long long t0 = clock64();
+    bool ok;
+    while (!(ok = *flag == seq) && clock64() - t0 < limit) {}
+    if (!ok) *late = seq;
+    __threadfence_system();
+}
+__global__ void k_tab_patch(ExpDesc* tab, TabPatch p) {
+    const int i = threadIdx.x;
+    if (i < p.n) tab[p.idx[i]] = p.d[i];
+}
+void launch_tab_patch(ExpDesc* tab, const TabPatch& p, cudaStream_t st) { k_tab_patch<<<1, 16, 0, st>>>(tab, p); }
+void launch_wait_flag(const void* flag, uint32_t seq, cudaStream_t st, long long limit, void* late) { k_wait_flag<<<1, 1, 0, st>>>((const volatile uint32_t*)flag, seq, limit, (volatile uint32_t*)late); }
+__global__ void k_scatter_rows_dyn(const float* __restrict__ src, const int* __restrict__ pidx, const volatile int* count, float* __restrict__ y) {
+    const int r = blockIdx.x;
+    if (r >= *count) return;
+    const int p = pidx[r];
+    for (int j = threadIdx.x; j < 768; j += blockDim.x) y[(size_t)p * 768 + j] = src[(size_t)r * 768 + j];
+}
+void launch_scatter_rows_dyn(const float* src, const int* pidx, const void* count, int nmax, float* y, cudaStream_t st) {
+    k_scatter_rows_dyn<<<nmax, 256, 0, st>>>(src, pidx, (const volatile int*)count, y);
+}
+// NCX_TLOG (diagnostics): card clock (ns) into mapped host memory
+__global__ void k_tstamp(volatile unsigned long long* p) { unsigned long long t; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t)); *p = t; }
+void launch_tstamp(void* p, cudaStream_t st) { k_tstamp<<<1, 1, 0, st>>>((volatile unsigned long long*)p); }
 void launch_scatter_rows(const float* src, const int* pidx, int n, float* y, cudaStream_t st) {
     if (n > 0) k_scatter_rows<<<n, 256, 0, st>>>(src, pidx, n, y);
 }
@@ -1903,6 +1973,7 @@ void launch_topk_det(const float* scores, int stride, int32_t* topk_out, int pos
 #include "ncx_gdp_prefill.cuh"
 #include "ncx_dsa_prefill.cuh"
 #include "ncx_topk_par.cuh"
+#include "ncx_dsa_sm86.cuh"  // Ampere: DSA layer, stream norm and GDP step of one row
 
 namespace ncx {
 
@@ -2636,12 +2707,55 @@ void launch_gemv_iq_f32(int code, const uint8_t* raw, const __nv_bfloat16* x, in
     k_gemv_iq<float><<<(N + 7) / 8, 256, 0, st>>>(code, raw, x, M, N, K, 0, 0.0f, y);
 }
 
+bool launch_head_sm86(int code, const uint8_t* raw, const __nv_bfloat16* x, int N, int K, float* y, cudaStream_t st) {
+#if defined(STRATA_USE_HIP)
+    return false;
+#else
+    return gemv86::launch_head(code, raw, x, N, K, y, st);
+#endif
+}
+bool launch_shared_sm86(int c1, const uint8_t* r1, int N1, int K1, int c2, const uint8_t* r2, int N2, int K2, const __nv_bfloat16* x, float cs,
+                        __nv_bfloat16* mid, __nv_bfloat16* y, cudaStream_t st) {
+#if defined(STRATA_USE_HIP)
+    return false;
+#else
+    return gemv86::launch_pair(c1, r1, N1, K1, c2, r2, N2, K2, x, cs, mid, y, st);
+#endif
+}
+
+#if defined(STRATA_USE_HIP)
+bool dense_to_columns(int, const uint8_t*, uint8_t*, int, int, cudaStream_t) { return false; }
+bool launch_dense_sm86(int, const uint8_t*, int, int, const uint8_t*, const __nv_bfloat16*, float, __nv_bfloat16*, cudaStream_t) { return false; }
+void launch_dense_col_rows(const uint8_t*, const __nv_bfloat16*, int, bool, float, __nv_bfloat16*, cudaStream_t) {}
+void launch_dense_col_bf16(const uint8_t*, __nv_bfloat16*, cudaStream_t) {}
+void launch_dense_col_q8_64(const uint8_t*, int8_t*, float*, cudaStream_t) {}
+bool launch_wo_sm86(int, const uint8_t*, const __nv_bfloat16*, int, int, __nv_bfloat16*, cudaStream_t) { return false; }
+#else
+bool dense_to_columns(int code, const uint8_t* raw, uint8_t* dst, int N, int K, cudaStream_t st) { return dense86::to_columns(code, raw, dst, N, K, st); }
+bool launch_dense_sm86(int c1, const uint8_t* w1, int N1, int K1, const uint8_t* w2col, const __nv_bfloat16* x, float cs, __nv_bfloat16* y, cudaStream_t st) {
+    return dense86::launch_pair(c1, w1, N1, K1, w2col, x, cs, y, st);
+}
+void launch_dense_col_rows(const uint8_t* col, const __nv_bfloat16* x, int M, bool act, float cs, __nv_bfloat16* y, cudaStream_t st) {
+    dense86::launch_rows(col, x, M, act, cs, y, st);
+}
+void launch_dense_col_bf16(const uint8_t* col, __nv_bfloat16* out, cudaStream_t st) {
+    dense86::k_decode<false><<<dim3(dense86::KD / 64, dense86::NT), 128, 0, st>>>(col, out, nullptr, nullptr);
+}
+void launch_dense_col_q8_64(const uint8_t* col, int8_t* wq, float* wsc, cudaStream_t st) {
+    dense86::k_decode<true><<<dim3(dense86::KD / 64, dense86::NT), 128, 0, st>>>(col, nullptr, wq, wsc);
+}
+bool launch_wo_sm86(int code, const uint8_t* raw, const __nv_bfloat16* x, int N, int K, __nv_bfloat16* y, cudaStream_t st) {
+    return dense86::launch_wo(code, raw, x, N, K, y, st);
+}
+#endif
+
 void launch_gdp_in_iq6(const int codes[4], const uint8_t* const raws[4], const int ns[4],
                        const __nv_bfloat16* w_decay, int n_decay, const __nv_bfloat16* w_beta, int n_beta,
                        const __nv_bfloat16* x, int M, int K, __nv_bfloat16* dst, cudaStream_t st) {
 #if defined(STRATA_USE_HIP)
     hipiq::launch_gdp_in_iq6_hip(codes, raws, ns, w_decay, n_decay, w_beta, n_beta, x, M, K, dst, st);
 #else
+    if (gin86::launch(codes, raws, ns, w_decay, n_decay, w_beta, n_beta, x, M, K, dst, st)) return;
     iqtrunk::launch_gdp_in_iq6_impl(codes, raws, ns, w_decay, n_decay, w_beta, n_beta, x, M, K, dst, st);
 #endif
 }
@@ -2680,6 +2794,19 @@ __global__ void k_pack_6_bf16(const __nv_bfloat16* a0, int n0, const __nv_bfloat
     dst[(size_t)t * tot + c] = v;
 }
 
+#if !defined(STRATA_USE_HIP)
+bool launch_gdp_in_pp(const int codes[4], const uint8_t* const raws[4], const int ns[4], const __nv_bfloat16* x, int M, int K,
+                      void* scratch, size_t scratch_bytes, __nv_bfloat16* dst, int ld, cudaStream_t st) {
+    if (!scratch || !gin86::pp_ok(codes, ns, M, K, scratch_bytes)) return false;
+    gin86::launch_pp(codes, raws, ns, x, M, K, scratch, dst, ld, st);
+    return true;
+}
+void launch_put_cols(const __nv_bfloat16* a, int na, const __nv_bfloat16* b, int nb, int T, __nv_bfloat16* dst, int ld, int off, cudaStream_t st) {
+    const long long n = (long long)T * (na + nb);
+    gin86::k_put_cols<<<(unsigned)((n + 255) / 256), 256, 0, st>>>(a, na, b, nb, T, ld, off, dst);
+}
+#endif
+
 void launch_pack_6_bf16(const __nv_bfloat16* a0, int n0, const __nv_bfloat16* a1, int n1,
                         const __nv_bfloat16* a2, int n2, const __nv_bfloat16* a3, int n3,
                         const __nv_bfloat16* a4, int n4, const __nv_bfloat16* a5, int n5,
@@ -2689,6 +2816,124 @@ void launch_pack_6_bf16(const __nv_bfloat16* a0, int n0, const __nv_bfloat16* a1
 }
 
 // ============================================================================
+// ------------------------------------------------------------------------------------------------
+// Cache-biased router top-k (opt-in NCX_CACHE_BIAS): prefers VRAM-resident experts on near ties
+// while keeping routed weights equal to true sigmoid(logits) and ranking by sigmoid(logits) + router_bias + (in_vram ? cache_bias : 0).
+// ------------------------------------------------------------------------------------------------
+__device__ __forceinline__ bool ncx_b_better(float va, int ia, float vb, int ib) {
+    const bool a = (ia != 0x7FFFFFFF);
+    const bool b = (ib != 0x7FFFFFFF);
+    if (a != b) return a;
+    if (!a) return false;
+    return (va > vb) || (va == vb && ia < ib);
+}
+__device__ __forceinline__ float ncx_b_sanitize(float v) {
+    const unsigned bits = __float_as_uint(v);
+    if ((bits & 0x7FFFFFFFu) > 0x7F800000u) return -FLT_MAX;
+    if ((bits & 0x7F800000u) == 0x7F800000u) return (bits & 0x80000000u) ? -FLT_MAX : FLT_MAX;
+    return v;
+}
+__device__ __forceinline__ float ncx_b_sigmoid(float lg) {
+    const unsigned bits = __float_as_uint(lg);
+    if ((bits & 0x7FFFFFFFu) > 0x7F800000u) return 0.0f;
+    if ((bits & 0x7F800000u) == 0x7F800000u) return (bits & 0x80000000u) ? 0.0f : 1.0f;
+    if (lg <= -88.0f) return 0.0f;
+    if (lg >= 88.0f) return 1.0f;
+    const float s = 1.0f / (1.0f + expf(-lg));
+    return ((__float_as_uint(s) & 0x7F800000u) != 0x7F800000u) ? s : 0.0f;
+}
+__global__ void __launch_bounds__(256) k_ncx_biased_router_topk(
+    const float* __restrict__ logits, const float* __restrict__ biases,
+    const ExpDesc* __restrict__ tab_layer, const uint8_t* __restrict__ peer_own_layer,
+    float cache_bias, int32_t* __restrict__ topk_ids, float* __restrict__ topk_weights,
+    int E, int K, float routed_scale, int keep) {
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int wid = tid >> 5, lane = tid & 31;
+    const float* l_row = logits + (int64_t)t * E;
+    const int e0 = tid, e1 = tid + 256;
+    int32_t id0 = (e0 < E) ? e0 : 0x7FFFFFFF;
+    int32_t id1 = (e1 < E) ? e1 : 0x7FFFFFFF;
+    float ky0 = -FLT_MAX, sc0 = 0.0f;
+    float ky1 = -FLT_MAX, sc1 = 0.0f;
+    float add0 = 0.0f, add1 = 0.0f;  // residency bonus, applied from rank `keep` on: the first `keep` picks are the model's own
+    if (e0 < E) {
+        const float lg = l_row[e0];
+        sc0 = ncx_b_sigmoid(lg);
+        float b0 = biases ? biases[e0] : 0.0f;
+        if ((__float_as_uint(b0) & 0x7FFFFFFFu) > 0x7F800000u) b0 = 0.0f;
+        const bool in_vram = (tab_layer && tab_layer[e0].base != nullptr) || (peer_own_layer && peer_own_layer[e0] != 0);
+        add0 = in_vram ? cache_bias : 0.0f;
+        ky0 = keep > 0 ? ncx_b_sanitize(sc0 + b0) : ncx_b_sanitize(sc0 + b0 + add0);
+    }
+    if (e1 < E) {
+        const float lg = l_row[e1];
+        sc1 = ncx_b_sigmoid(lg);
+        float b1 = biases ? biases[e1] : 0.0f;
+        if ((__float_as_uint(b1) & 0x7FFFFFFFu) > 0x7F800000u) b1 = 0.0f;
+        const bool in_vram = (tab_layer && tab_layer[e1].base != nullptr) || (peer_own_layer && peer_own_layer[e1] != 0);
+        add1 = in_vram ? cache_bias : 0.0f;
+        ky1 = keep > 0 ? ncx_b_sanitize(sc1 + b1) : ncx_b_sanitize(sc1 + b1 + add1);
+    }
+    __shared__ float s_val[2][8];
+    __shared__ int32_t s_idx[2][8];
+    __shared__ float s_sc[2][8];
+    __shared__ float s_out_w[16];
+    float sum_w = 0.0f;
+    int32_t* ids = topk_ids + (int64_t)t * K;
+    float* wts = topk_weights + (int64_t)t * K;
+    for (int k = 0; k < K; ++k) {
+        if (k == keep && k > 0) {
+            if (id0 != 0x7FFFFFFF) ky0 = ncx_b_sanitize(ky0 + add0);
+            if (id1 != 0x7FFFFFFF) ky1 = ncx_b_sanitize(ky1 + add1);
+        }
+        float bv = ky0; int32_t bi = id0; float bs = sc0;
+        if (ncx_b_better(ky1, id1, bv, bi)) { bv = ky1; bi = id1; bs = sc1; }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xFFFFFFFFu, bv, off);
+            const int32_t oi = __shfl_xor_sync(0xFFFFFFFFu, bi, off);
+            const float os = __shfl_xor_sync(0xFFFFFFFFu, bs, off);
+            if (ncx_b_better(ov, oi, bv, bi)) { bv = ov; bi = oi; bs = os; }
+        }
+        const int buf = k & 1;
+        if (lane == 0) { s_val[buf][wid] = bv; s_idx[buf][wid] = bi; s_sc[buf][wid] = bs; }
+        __syncthreads();
+        float wv = s_val[buf][0]; int32_t wi = s_idx[buf][0]; float ws = s_sc[buf][0];
+        #pragma unroll
+        for (int w = 1; w < 8; ++w) {
+            const float ov = s_val[buf][w]; const int32_t oi = s_idx[buf][w];
+            if (ncx_b_better(ov, oi, wv, wi)) { wv = ov; wi = oi; ws = s_sc[buf][w]; }
+        }
+        if (tid == 0) {
+            const bool valid_win = (wi >= 0 && wi < E);
+            ids[k] = valid_win ? wi : 0;
+            const float safe_ws = valid_win ? ws : 0.0f;
+            s_out_w[k] = safe_ws;
+            sum_w += safe_ws;
+        }
+        const int32_t win = wi;
+        if (id0 == win) { id0 = 0x7FFFFFFF; ky0 = -FLT_MAX; sc0 = 0.0f; }
+        if (id1 == win) { id1 = 0x7FFFFFFF; ky1 = -FLT_MAX; sc1 = 0.0f; }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        const float inv = (sum_w > 0.0f) ? (routed_scale / sum_w) : 0.0f;
+        for (int k = 0; k < K; ++k) wts[k] = s_out_w[k] * inv;
+    }
+}
+void launch_biased_router_topk(const float* router_logits, const float* router_biases, const ExpDesc* tab_layer,
+                               const uint8_t* peer_own_layer, float cache_bias, int32_t* topk_ids, float* topk_weights,
+                               int T, int E, int K, float routed_scale, cudaStream_t st) {
+    static const int keep = std::getenv("NCX_CACHE_BIAS_KEEP") ? std::max(0, std::min(16, std::atoi(std::getenv("NCX_CACHE_BIAS_KEEP")))) : 0;
+    static const bool said = (std::fprintf(stderr, "[ncx] cache_bias: the first %d of %d experts are never replaced\n", keep, K), true);
+    (void)said;
+    k_ncx_biased_router_topk<<<T, 256, 0, st>>>(router_logits, router_biases, tab_layer, peer_own_layer,
+                                                cache_bias, topk_ids, topk_weights, E, K, routed_scale, keep);
+}
+#include "ncx_route_sm86.cuh"  // Ampere: the bf16 path around the routed experts (decode, one row)
+#include "ncx_mixout_sm86.cuh"  // Ampere: mixer output + stream write + FFN norm (decode, one row)
+#include "ncx_shared_sm86.cuh"  // Ampere: the shared expert in one launch (decode, one row)
 // Hot-selected-page VRAM cache/ring for --kv-resident (zero host sync, bit-exact)
 // ============================================================================
 struct KvHotCacheMeta {

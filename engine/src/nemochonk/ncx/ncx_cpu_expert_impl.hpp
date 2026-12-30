@@ -1,5 +1,6 @@
 // ncx_cpu_expert_impl.hpp - internals shared by the ncx CPU expert translation units (scalar / AVX2 / AVX-512).
 #pragma once
+#include <cstdlib>
 #include <cstdint>
 #include <cstring>
 
@@ -145,6 +146,26 @@ void rows_dot_iq_avxvnni(int code, const uint8_t* base, int K, int r0, int nrows
 void rows_dot_iq_m_avxvnni(int code, const uint8_t* base, int K, int r0, int nrows, const float* const* xs, int M, float* const* outs);
 void rows_dot_iq_q8k_avxvnni(int code, const uint8_t* base, int nsb, int r0, int nrows, const Q8KBlk* const* qx, int M, float* const* outs);
 #endif
+void rows_dot_iq_avx2_fast(int code, const uint8_t* base, int K, int r0, int nrows, const float* x, float* out);
+void rows_dot_iq_m_avx2_fast(int code, const uint8_t* base, int K, int r0, int nrows, const float* const* xs, int M, float* const* outs);
+// input quantised once per expert instead of once per work item (same values, same results); buffers 64-byte aligned
+void iq_quant_avx2(const float* x, int K, void* out);
+size_t iq_quant_bytes(int K);
+void rows_dot_iq_pre_avx2(int code, const uint8_t* base, int K, int r0, int nrows, const void* qx, float* out);
+extern bool iq_sgn_vec;  // IQ2_XXS / IQ2_XS, one token: sign vectors computed instead of loaded from a table (same results); set between batches only
+extern bool iq_sb_vec;   // IQ1_S .. IQ3_XXS, one token: indices, signs and scales prepared per superblock (same results); set between batches only
+// left (half 0) or right (half 1) half of the columns, codes IQ1_S .. IQ4_XS, even nrows. half 0 writes st [nrows][8], half 1 reads it and writes out
+void rows_dot_iq_half_avx2(int code, const uint8_t* base, int K, int r0, int nrows, const void* qx, float* out, int half, float* st);
+// all-zero groups of 8 inside the 32-blocks that are not skipped; *act8 += groups in those blocks (NCX_CPU_TRACE)
+long iq_zero8_avx2(const void* qx, int nsb, long* act8);
+inline int iq_cpu_first() {  // DC_IQ1_S = 31 (upstream starts at 32, so IQ1_S ran in the scalar path); NCX_CPU_IQ1S=0: as upstream
+    static const int c = [] { const char* v = std::getenv("NCX_CPU_IQ1S"); return v && std::atoi(v) == 0 ? 32 : 31; }();
+    return c;
+}
+inline bool iq_cpu_fast() {  // NCX_CPU_IQ_FAST=0: the older IQ kernels (same results)
+    static const bool on = [] { const char* v = std::getenv("NCX_CPU_IQ_FAST"); return !v || std::atoi(v) != 0; }();
+    return on;
+}
 void rows_dot_iq_avx512(int code, const uint8_t* base, int K, int r0, int nrows, const float* x, float* out);
 void rows_dot_iq_m_avx512(int code, const uint8_t* base, int K, int r0, int nrows, const float* const* xs, int M, float* const* outs);
 #endif

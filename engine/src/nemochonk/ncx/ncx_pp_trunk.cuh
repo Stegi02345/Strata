@@ -106,7 +106,7 @@ __global__ void __launch_bounds__(256) k_pp_xq(const __nv_bfloat16* __restrict__
 template <bool X16, int PP_STAGES>
 __global__ void __launch_bounds__(PP_THREADS, PP_STAGES == 1 ? 2 : 1)
     k_pp_gemm(const int8_t* __restrict__ ah, const int8_t* __restrict__ al, const float* __restrict__ xs, const int8_t* __restrict__ wq,
-              const float* __restrict__ wsc, int M, int N, int K, __nv_bfloat16* __restrict__ y) {
+              const float* __restrict__ wsc, int M, int N, int K, __nv_bfloat16* __restrict__ y, int ldy) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     constexpr int NA = X16 ? 2 : 1;
     constexpr int STAGE_BYTES = (NA + 1) * PP_TILE + 2 * 128 * 4;
@@ -265,7 +265,7 @@ __global__ void __launch_bounds__(PP_THREADS, PP_STAGES == 1 ? 2 : 1)
                     __nv_bfloat162 o;
                     o.x = __float2bfloat16_rn(acc[i][j][2 * h]);
                     o.y = __float2bfloat16_rn(acc[i][j][2 * h + 1]);
-                    *reinterpret_cast<__nv_bfloat162*>(y + (size_t)row * N + col) = o;
+                    *reinterpret_cast<__nv_bfloat162*>(y + (size_t)row * ldy + col) = o;
                 }
             }
         }
@@ -279,7 +279,7 @@ constexpr int PP86_ATILE = 64 * 64, PP86_BTILE = 128 * 64;
 template <bool X16>
 __global__ void __launch_bounds__(PP_THREADS, 2)
     k_pp_gemm_sm86(const int8_t* __restrict__ ah, const int8_t* __restrict__ al, const float* __restrict__ xs, const int8_t* __restrict__ wq,
-                   const float* __restrict__ wsc, int M, int N, int K, __nv_bfloat16* __restrict__ y) {
+                   const float* __restrict__ wsc, int M, int N, int K, __nv_bfloat16* __restrict__ y, int ldy) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     constexpr int NA = X16 ? 2 : 1;
     constexpr int STAGE_BYTES = NA * PP86_ATILE + PP86_BTILE + (64 + 128) * 4;
@@ -428,7 +428,7 @@ __global__ void __launch_bounds__(PP_THREADS, 2)
                     __nv_bfloat162 o;
                     o.x = __float2bfloat16_rn(acc[i][j][2 * h]);
                     o.y = __float2bfloat16_rn(acc[i][j][2 * h + 1]);
-                    *reinterpret_cast<__nv_bfloat162*>(y + (size_t)row * N + col) = o;
+                    *reinterpret_cast<__nv_bfloat162*>(y + (size_t)row * ldy + col) = o;
                 }
             }
         }
@@ -479,7 +479,7 @@ int pp_trunk_tile_rows(int M, int K) {
 }
 
 template <bool X16, int NS>
-static void pp_gemm_launch_ns(const int8_t* q, const float* sc, int M, int N, int K, __nv_bfloat16* y, cudaStream_t st) {
+static void pp_gemm_launch_ns(const int8_t* q, const float* sc, int M, int N, int K, __nv_bfloat16* y, cudaStream_t st, int ldy) {
     constexpr int NA = X16 ? 2 : 1;
     constexpr int SMEM = NS * ((NA + 1) * pptrunk::PP_TILE + 2 * 128 * 4);
     static bool attr = false;
@@ -488,11 +488,11 @@ static void pp_gemm_launch_ns(const int8_t* q, const float* sc, int M, int N, in
         attr = true;
     }
     const int nblk = ((M + 127) / 128) * ((N + 127) / 128);
-    pptrunk::k_pp_gemm<X16, NS><<<nblk, pptrunk::PP_THREADS, SMEM, st>>>(g_pp_ah, g_pp_al, g_pp_xs, q, sc, M, N, K, y);
+    pptrunk::k_pp_gemm<X16, NS><<<nblk, pptrunk::PP_THREADS, SMEM, st>>>(g_pp_ah, g_pp_al, g_pp_xs, q, sc, M, N, K, y, ldy);
 }
 
 template <bool X16>
-static void pp_gemm_launch_sm86(const int8_t* q, const float* sc, int M, int N, int K, __nv_bfloat16* y, cudaStream_t st) {
+static void pp_gemm_launch_sm86(const int8_t* q, const float* sc, int M, int N, int K, __nv_bfloat16* y, cudaStream_t st, int ldy) {
     constexpr int NA = X16 ? 2 : 1;
     constexpr int SMEM = 2 * (NA * pptrunk::PP86_ATILE + pptrunk::PP86_BTILE + (64 + 128) * 4);
     static bool attr = false;
@@ -501,36 +501,37 @@ static void pp_gemm_launch_sm86(const int8_t* q, const float* sc, int M, int N, 
         attr = true;
     }
     const int nblk = ((M + 63) / 64) * ((N + 127) / 128);
-    pptrunk::k_pp_gemm_sm86<X16><<<nblk, pptrunk::PP_THREADS, SMEM, st>>>(g_pp_ah, g_pp_al, g_pp_xs, q, sc, M, N, K, y);
+    pptrunk::k_pp_gemm_sm86<X16><<<nblk, pptrunk::PP_THREADS, SMEM, st>>>(g_pp_ah, g_pp_al, g_pp_xs, q, sc, M, N, K, y, ldy);
 }
 
 template <bool X16>
-static void pp_gemm_launch(const int8_t* q, const float* sc, int M, int N, int K, __nv_bfloat16* y, cudaStream_t st) {
+static void pp_gemm_launch(const int8_t* q, const float* sc, int M, int N, int K, __nv_bfloat16* y, cudaStream_t st, int ldy) {
     static const int sm86_env = std::getenv("NCX_PP_SM86") ? std::atoi(std::getenv("NCX_PP_SM86")) : -1;
     const bool use_sm86 = (sm86_env >= 0) ? (sm86_env != 0) : (g_pp_major == 8 && g_pp_minor < 9);
-    if (use_sm86) pp_gemm_launch_sm86<X16>(q, sc, M, N, K, y, st);
-    else if (g_pp_major >= 8) pp_gemm_launch_ns<X16, 3>(q, sc, M, N, K, y, st);
-    else pp_gemm_launch_ns<X16, 1>(q, sc, M, N, K, y, st);  // Turing sm_75: no cp.async -> NS=1 halves SMEM (25 KiB X16 / 17 KiB X8) for 2x occupancy
+    if (use_sm86) pp_gemm_launch_sm86<X16>(q, sc, M, N, K, y, st, ldy);
+    else if (g_pp_major >= 8) pp_gemm_launch_ns<X16, 3>(q, sc, M, N, K, y, st, ldy);
+    else pp_gemm_launch_ns<X16, 1>(q, sc, M, N, K, y, st, ldy);  // Turing sm_75: no cp.async -> NS=1 halves SMEM (25 KiB X16 / 17 KiB X8) for 2x occupancy
 }
 
 void launch_pp_gemm_bf16(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, int K, bool fwht, bool act, float cs,
-                         __nv_bfloat16* y, cudaStream_t st) {
+                         __nv_bfloat16* y, cudaStream_t st, int ldy) {
+    if (ldy <= 0) ldy = N;
     if (!g_pp_ah || g_pp_rows == 0) return;
     const int step = (int)g_pp_rows;
     for (int m0 = 0; m0 < M; m0 += step) {
         const int mc = std::min(step, M - m0);
         const __nv_bfloat16* xm = x + (size_t)m0 * K;
-        __nv_bfloat16* ym = y + (size_t)m0 * N;
+        __nv_bfloat16* ym = y + (size_t)m0 * ldy;
         const long long items = (long long)mc * (K / 128);
         const unsigned blocks = (unsigned)std::min<long long>((items + 7) / 8, 1 << 20);
         if (g_pp_x16) {
             if (act) pptrunk::k_pp_xq<true, true><<<blocks, 256, 0, st>>>(xm, mc, K, fwht ? 1 : 0, cs, g_pp_ah, g_pp_al, g_pp_xs);
             else pptrunk::k_pp_xq<true, false><<<blocks, 256, 0, st>>>(xm, mc, K, fwht ? 1 : 0, cs, g_pp_ah, g_pp_al, g_pp_xs);
-            pp_gemm_launch<true>(q, sc, mc, N, K, ym, st);
+            pp_gemm_launch<true>(q, sc, mc, N, K, ym, st, ldy);
         } else {
             if (act) pptrunk::k_pp_xq<false, true><<<blocks, 256, 0, st>>>(xm, mc, K, fwht ? 1 : 0, cs, g_pp_ah, g_pp_al, g_pp_xs);
             else pptrunk::k_pp_xq<false, false><<<blocks, 256, 0, st>>>(xm, mc, K, fwht ? 1 : 0, cs, g_pp_ah, g_pp_al, g_pp_xs);
-            pp_gemm_launch<false>(q, sc, mc, N, K, ym, st);
+            pp_gemm_launch<false>(q, sc, mc, N, K, ym, st, ldy);
         }
     }
 }
@@ -538,5 +539,5 @@ void launch_pp_gemm_bf16(const int8_t* q, const float* sc, const __nv_bfloat16* 
 bool pp_trunk_init(int, int, int) { return false; }
 bool pp_trunk_ready(int, int) { return false; }
 int pp_trunk_tile_rows(int, int) { return 0; }
-void launch_pp_gemm_bf16(const int8_t*, const float*, const __nv_bfloat16*, int, int, int, bool, bool, float, __nv_bfloat16*, cudaStream_t) {}
+void launch_pp_gemm_bf16(const int8_t*, const float*, const __nv_bfloat16*, int, int, int, bool, bool, float, __nv_bfloat16*, cudaStream_t, int) {}
 #endif
