@@ -17,6 +17,7 @@
 #include "ncx_prefill_clamp.hpp"
 #include "ncx_cpu_expert.hpp"
 #include "ncx_kernels.hpp"
+namespace ncx { void launch_tstamp(void* p, cudaStream_t st); }
 #include "ncx_kvarena.hpp"
 #include "ncx_kv_stream.hpp"
 #include "ncx_pack.hpp"
@@ -1141,7 +1142,9 @@ struct Engine {
     bool emb_inflight = false;
     void* d_cublas_ws = nullptr;
     int argmax_row0() {
+        tl_card(28, 2); tl_host(28, 2);
         nc_argmax_f32(d_logits, VOCAB, d_amax_id, d_amax_val, st);
+        tl_card(28, 3);
         int32_t r = 0;
         CK(cudaMemcpyAsync(&r, d_amax_id, 4, cudaMemcpyDeviceToHost, st));
         CK(cudaStreamSynchronize(st));
@@ -2118,6 +2121,21 @@ struct Engine {
         ab_last = t; ab_b0 = ab_bat; ab_e0 = (long)tier.cpu_expert_calls; ab_f0 = (long)(tier.fetch_bytes >> 10);
     }
     long ab_bat = 0, ab_b0 = 0, ab_e0 = 0, ab_f0 = 0;
+    // NCX_TLOG=<file> (diagnostics): per MoE layer of decode tokens 200..399 the card clock at: start, ids posted, experts queued, before combine, after the write; host clock at: queue start, kick, ids seen, served
+    struct TL2 { uint64_t c[5]; double h[5]; int slot, miss; };
+    const char* tlog = std::getenv("NCX_TLOG");
+    TL2* tl_h = nullptr; uint8_t* tl_d = nullptr; int tl_tok = 0; long tl_base = -1;
+    TL2* tl_at(int slot) { return tl_base < 0 ? nullptr : tl_h + tl_base + slot; }
+    void tl_card(int slot, int k) { if (tl_base >= 0) ncx::launch_tstamp(tl_d + (tl_base + slot) * sizeof(TL2) + k * 8, st); }
+    void tl_host(int slot, int k) { if (tl_base >= 0) tl_h[tl_base + slot].h[k] = now_s(); }
+    void tl_begin(int T) {
+        if (!tlog || T != 1) { tl_base = -1; return; }
+        const int n = 200;
+        if (!tl_h) { CK(cudaHostAlloc((void**)&tl_h, n * 29 * sizeof(TL2), cudaHostAllocMapped)); CK(cudaHostGetDevicePointer((void**)&tl_d, tl_h, 0)); std::memset(tl_h, 0, n * 29 * sizeof(TL2)); }
+        const int i = tl_tok++ - 200;
+        tl_base = i >= 0 && i < n ? (long)i * 29 : -1;
+        if (i == n) { CK(cudaStreamSynchronize(st)); if (FILE* f = std::fopen(tlog, "wb")) { std::fwrite(tl_h, sizeof(TL2), n * 29, f); std::fclose(f); } }
+    }
     void run_moe_pool(Layer& l, int T, int phase = 0);  // phase 0: all at once; 1: request the router ids, 3: classify + start the copies, 2: finish (decode copy overlap)
     bool ensure_stage();
     void fetch_expert(int g, int slot, cudaStream_t s = nullptr);
@@ -5899,6 +5917,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         const bool hip_kick = (hip_kick_env >= 0) ? (hip_kick_env != 0) : (arch.cls == ncx::ArchClass::RDNA4);
         if (hip_kick && phase == 1) (void)cudaStreamQuery(st);
 #endif
+        tl_card(l.moe_slot, 1);
         if (pp.early) {  // the experts that are in the pool right now run straight away, from the device-side table; the pairs of absent experts are skipped by the kernels
 #if defined(STRATA_USE_HIP)
             if (pack.is_gguf) {
@@ -5929,6 +5948,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         CK(cudaEventSynchronize(ev_ids));
     }
     const double ht_b = prof ? now_s() : 0;
+    if (phase == 3) tl_host(l.moe_slot, 2);
     const int base_g = l.moe_slot * NEXP;
     static FILE* const route_log = std::getenv("NCX_ROUTE_LOG") ? std::fopen(std::getenv("NCX_ROUTE_LOG"), "ab") : nullptr;  // decode rows: int16 layer + the 10 ids in rank order
     if (route_log && decode_like) {
@@ -6248,6 +6268,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         kcopy = false;
         // Enqueue async background promotions for hot CPU-computed misses AFTER ev_copy so they never stall phase 2!
         if (async_promo && !cpu_list.empty()) enqueue_async_promos(l, cpu_list, protect);
+        if (tl_base >= 0) { tl_host(l.moe_slot, 3); tl_at(l.moe_slot)->slot = l.moe_slot; tl_at(l.moe_slot)->miss = (int)cjobs.size(); }
         pp.base_g = base_g;
         pp.active = true;
         if (prof) { ht_sync += ht_b - ht_a; ht_host += now_s() - ht_b; ++ht_n; }
@@ -6992,7 +7013,10 @@ void Engine::forward(const int* ids, int T) {
         if (need_refresh) refresh_sm120_overlap_tables();
     }
     if (ab_on) ab_step(T);
+    tl_begin(T);
+    if (T == 1) { tl_host(28, 0); tl_card(28, 0); }
     auto run_layer = [&](Layer& l) {
+        if (l.ffn == 2) { tl_host(l.moe_slot, 0); tl_card(l.moe_slot, 0); }
         if (pred_log && l.ffn == 2) { std::memcpy(pl_prev, pl_h, sizeof(pl_h)); std::memcpy(pl_prevw, pl_hw, sizeof(pl_hw)); pl_have = pl_slot; }
         auto route_topk = [&](cudaStream_t st_cur) {
             if (l.moe_slot == 0) learn_now = !learn_file.empty() && T <= 8 && !pp_on && !peer && (learn_step++ & 7) == 0;
@@ -7197,6 +7221,7 @@ void Engine::forward(const int* ids, int T) {
                 }
             } else if (defer_pool) {
                 run_moe_pool(l, T, 1);
+                tl_card(l.moe_slot, 2);
                 hts(1);
             } else if (spec_tail) {
                 // sp-moe: the routed tail (combine, norm, up projection) is queued right behind the early expert launch, BEFORE the host has looked at the ids; a layer whose ids
@@ -7263,6 +7288,7 @@ void Engine::forward(const int* ids, int T) {
             else qlin_write(l.sh_w2, d_shared_inter, T, true, l.f_write, l.f_ret, d_shared_out, d_routed_out);
             hts(3);
             if (defer_pool) {  // routed tail: the copies issued before the mixer have had the mixer + shared expert to finish
+            tl_card(l.moe_slot, 3);
                 run_moe_pool(l, T, 3);  // wait for the router ids (the mixer + shared expert are queued), classify, start the copies / CPU experts
                 hts(4);
                 if (T <= 8) run_moe_pool(l, T, 2);  // one launch of the resident + promoted experts after the copies, CPU experts, combine (a prefill chunk did all of it in phase 3)
@@ -7286,6 +7312,7 @@ void Engine::forward(const int* ids, int T) {
             else if (late_write) nc_wide_write(d_streams, d_routed_out, d_shared_out, l.f_write, l.f_ret, MAX_FORGET, T, H, R, st, pack.is_gguf);
         }
         pmark(l.ffn == 1 ? "ffn_dense" : (l.ffn == 2 ? "ffn_moe_rest" : "other"));
+        if (l.ffn == 2) { tl_card(l.moe_slot, 4); tl_host(l.moe_slot, 1); }
         hts(6);
         if (ht_on && T == 1 && l.ffn == 2 && defer_pool) {
             ht_acc[0] += ht_t[1] - ht_t[0]; ht_acc[1] += ht_t[2] - ht_t[1]; ht_acc[2] += ht_t[3] - ht_t[2]; ht_acc[3] += ht_t[4] - ht_t[3];
@@ -7438,6 +7465,7 @@ void Engine::forward(const int* ids, int T) {
     if (use_wstep) flush_wstep(readout, final_norm, d_final_h, nullptr, nullptr, nullptr);
     else nc_wide_read_rmsnorm(d_streams, readout, final_norm, d_final_h, T, H, R, EPS, st, pack.is_gguf, nullptr);
     pmark("lastnorm");
+    if (T == 1) { tl_card(28, 1); tl_host(28, 1); }
     pflush();
     pos += T;
     if (tl_on && T == 1 && !tl_ev.empty()) {

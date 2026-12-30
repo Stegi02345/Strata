@@ -1676,6 +1676,9 @@ __global__ void k_wait_flag(const volatile uint32_t* flag, uint32_t seq) {
     __threadfence_system();
 }
 void launch_wait_flag(const void* flag, uint32_t seq, cudaStream_t st) { k_wait_flag<<<1, 1, 0, st>>>((const volatile uint32_t*)flag, seq); }
+// NCX_TLOG (diagnostics): card clock (ns) into mapped host memory
+__global__ void k_tstamp(volatile unsigned long long* p) { unsigned long long t; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t)); *p = t; }
+void launch_tstamp(void* p, cudaStream_t st) { k_tstamp<<<1, 1, 0, st>>>((volatile unsigned long long*)p); }
 void launch_scatter_rows(const float* src, const int* pidx, int n, float* y, cudaStream_t st) {
     if (n > 0) k_scatter_rows<<<n, 256, 0, st>>>(src, pidx, n, y);
 }
