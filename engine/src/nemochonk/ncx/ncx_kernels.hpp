@@ -78,10 +78,10 @@ bool gemv_dm_supported(int K);
 void launch_gemv_dm_bf16(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, int K, bool fwht, bool act, float cs, __nv_bfloat16* y, cudaStream_t st);
 void launch_gemv_dm_f32(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, int K, bool fwht, float* y, cudaStream_t st);
 void launch_post_ids(const int* ids, int P, const void* lat, int n_bf16, int* h_ids, void* h_lat, void* flag, uint32_t seq, cudaStream_t st);
-void launch_wait_flag(const void* flag, uint32_t seq, cudaStream_t st);
 // a few changed entries of one layer's expert table, passed as kernel arguments (no copy command on the compute stream)
 struct TabPatch { int n; int idx[16]; ExpDesc d[16]; };
 void launch_tab_patch(ExpDesc* tab, const TabPatch& p, cudaStream_t st);
+void launch_wait_flag(const void* flag, uint32_t seq, cudaStream_t st, long long limit, void* late);  // late (mapped uint32): set to seq when the kernel gave up
 void launch_scatter_rows(const float* src, const int* pidx, int n, float* y, cudaStream_t st);
 void launch_stream_slabs(const ExpDesc* tab, const int* ids, int np, const uint32_t* nbytes, unsigned long long* sink, int blocks_x, cudaStream_t st);
 void launch_top8_softmax(const float* lg, int rows, int n, int* top_pos, float* top_val, float* pmax, cudaStream_t st);

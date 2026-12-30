@@ -1670,17 +1670,19 @@ void launch_post_ids(const int* ids, int P, const void* lat, int n_bf16, int* h_
     k_post_ids<<<1, 256, 0, st>>>(ids, P, (const uint32_t*)lat, n_bf16 / 2, h_ids, (uint32_t*)h_lat, (volatile uint32_t*)flag, seq);
 }
 // holds the stream until the CPU has written its sequence number; gives up after about 10^9 clocks (0.5 s) so a stalled host can never hang the card
-__global__ void k_wait_flag(const volatile uint32_t* flag, uint32_t seq) {
+__global__ void k_wait_flag(const volatile uint32_t* flag, uint32_t seq, long long limit, volatile uint32_t* late) {
     const long long t0 = clock64();
-    while (*flag != seq && clock64() - t0 < 900000000ll) {}
+    bool ok;
+    while (!(ok = *flag == seq) && clock64() - t0 < limit) {}
+    if (!ok) *late = seq;
     __threadfence_system();
 }
-void launch_wait_flag(const void* flag, uint32_t seq, cudaStream_t st) { k_wait_flag<<<1, 1, 0, st>>>((const volatile uint32_t*)flag, seq); }
 __global__ void k_tab_patch(ExpDesc* tab, TabPatch p) {
     const int i = threadIdx.x;
     if (i < p.n) tab[p.idx[i]] = p.d[i];
 }
 void launch_tab_patch(ExpDesc* tab, const TabPatch& p, cudaStream_t st) { k_tab_patch<<<1, 16, 0, st>>>(tab, p); }
+void launch_wait_flag(const void* flag, uint32_t seq, cudaStream_t st, long long limit, void* late) { k_wait_flag<<<1, 1, 0, st>>>((const volatile uint32_t*)flag, seq, limit, (volatile uint32_t*)late); }
 // NCX_TLOG (diagnostics): card clock (ns) into mapped host memory
 __global__ void k_tstamp(volatile unsigned long long* p) { unsigned long long t; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t)); *p = t; }
 void launch_tstamp(void* p, cudaStream_t st) { k_tstamp<<<1, 1, 0, st>>>((volatile unsigned long long*)p); }
