@@ -259,6 +259,15 @@ struct NcxCpuExpertPool::Impl {
     int i1 = P1_ITEMS, i2 = P2_ITEMS;  // items per unit in each phase
 
     // W1 rows [b*128, (b+nb)*128) of unit u -> act -> FWHT -> a (and its int8 copy)
+    bool pre = false;            // quantise each input once (NCX_CPU_QONCE=0: per work item)
+    std::vector<uint8_t> pq_buf; // per job: W1 input, W2 input
+    size_t pq1 = 0, pq2 = 0;
+    uint8_t* pq(int j, int k) { return (uint8_t*)(((uintptr_t)pq_buf.data() + 63) & ~(uintptr_t)63) + (size_t)j * (pq1 + pq2) + (k ? pq1 : 0); }
+    static bool pre_code(int c) { return c >= iq_cpu_first() && c <= 40; }
+    void quant_w2(int u) {
+        const int j = mem[(size_t)ustart[(size_t)u]];
+        if (pre && ulen[(size_t)u] == 1 && pre_code(jobs[j].c2)) iq_quant_avx2(a_buf.data() + (size_t)j * W1_ROWS, W2_COLS, pq(j, 1));
+    }
     void w1_blocks(int u, int b, int nb) {
         const int M = ulen[(size_t)u];
         const int* mj = mem.data() + ustart[(size_t)u];
@@ -280,6 +289,7 @@ struct NcxCpuExpertPool::Impl {
             if (M == 1) {
                 const int j = mj[0];
                 if (use_q && !is_gguf_iq_code(j0.c1)) qdot(T, j0.c1, j0.slab, W1_ROWS, W1_COLS, bb * P1_BLK, P1_BLK, xs[0], q1.at((size_t)q1idx[(size_t)j] * W1_COLS), h[0]);
+                else if (pre && !whole && pre_code(j0.c1)) rows_dot_iq_pre_avx2(j0.c1, j0.slab, W1_COLS, bb * P1_BLK, P1_BLK, pq(j, 0), h[0]);
                 else dot(T, j0.c1, j0.slab, W1_ROWS, W1_COLS, bb * P1_BLK, P1_BLK, xs[0], h[0]);
             } else {
                 float* outs[UMAX];
@@ -305,6 +315,8 @@ struct NcxCpuExpertPool::Impl {
             if (use_q && !is_gguf_iq_code(j0.c2))
                 qdot(T, j0.c2, w2_base, W2_ROWS, W2_COLS, r0, nr, a_buf.data() + (size_t)j * W1_ROWS,
                      q2.at((size_t)j * W1_ROWS), j0.y + r0);
+            else if (pre && pre_code(j0.c2))
+                rows_dot_iq_pre_avx2(j0.c2, w2_base, W2_COLS, r0, nr, pq(j, 1), j0.y + r0);
             else
                 dot(T, j0.c2, w2_base, W2_ROWS, W2_COLS, r0, nr, a_buf.data() + (size_t)j * W1_ROWS, j0.y + r0);
             return;
@@ -318,6 +330,7 @@ struct NcxCpuExpertPool::Impl {
     void do_item(int it) {
         if (whole) {
             w1_blocks(it, 0, P1_ITEMS);
+            quant_w2(it);
             w2_rows(it, 0, W2_ROWS);
             return;
         }
@@ -325,7 +338,10 @@ struct NcxCpuExpertPool::Impl {
         if (it < n1) {
             const int u = it / i1, b = it % i1;
             w1_blocks(u, b * m1, m1);
-            p1_left[u].fetch_sub(1, std::memory_order_release);
+            if (p1_left[u].fetch_sub(1, std::memory_order_acq_rel) == 2) {  // last W1 item: prepare the W2 input, then open W2
+                quant_w2(u);
+                p1_left[u].store(0, std::memory_order_release);
+            }
         } else {
             const int k = it - n1;
             const int u = k / i2, b = k % i2;
@@ -500,7 +516,7 @@ void NcxCpuExpertPool::submit(const NcxCpuExpertJob* jobs, int n) {
         I.p1_left.reset(new std::atomic<int>[(size_t)nu]);
         I.p1_cap = nu;
     }
-    for (int u = 0; u < nu; ++u) I.p1_left[u].store(I.i1, std::memory_order_relaxed);
+    for (int u = 0; u < nu; ++u) I.p1_left[u].store(I.i1 + 1, std::memory_order_relaxed);
     size_t need_zh = 0;
     for (int j = 0; j < n; ++j) if ((jobs[j].flags & 1) && !jobs[j].zh) ++need_zh;
     I.zh_buf.resize(need_zh * W1_COLS);
@@ -541,6 +557,20 @@ void NcxCpuExpertPool::submit(const NcxCpuExpertJob* jobs, int n) {
             I.q1idx[(size_t)j] = found;
         }
     }
+    I.pre = false;
+#if defined(NCX_CPUX_HAVE_X86)
+    static const bool qonce = !std::getenv("NCX_CPU_QONCE") || std::atoi(std::getenv("NCX_CPU_QONCE")) != 0;
+    if (qonce && I.dot == rows_dot_avx2 && iq_cpu_fast() && !I.use_q) {
+        I.pre = true;
+        I.pq1 = iq_quant_bytes(W1_COLS); I.pq2 = iq_quant_bytes(W2_COLS);
+        const size_t need = (size_t)n * (I.pq1 + I.pq2) + 64;
+        if (I.pq_buf.size() < need) I.pq_buf.resize(need);
+        if (!I.whole) for (int u = 0; u < nu; ++u) {
+            const int j = I.mem[(size_t)I.ustart[(size_t)u]];
+            if (I.ulen[(size_t)u] == 1 && Impl::pre_code(jobs[j].c1)) iq_quant_avx2(I.x1[(size_t)j], W1_COLS, I.pq(j, 0));
+        }
+    }
+#endif
     I.done.store(0, std::memory_order_relaxed);
     I.total_items = total;
     I.pending = true;

@@ -136,6 +136,10 @@ void rows_dot_iq_avx2(int code, const uint8_t* base, int K, int r0, int nrows, c
 void rows_dot_iq_m_avx2(int code, const uint8_t* base, int K, int r0, int nrows, const float* const* xs, int M, float* const* outs);
 void rows_dot_iq_avx2_fast(int code, const uint8_t* base, int K, int r0, int nrows, const float* x, float* out);
 void rows_dot_iq_m_avx2_fast(int code, const uint8_t* base, int K, int r0, int nrows, const float* const* xs, int M, float* const* outs);
+// input quantised once per expert instead of once per work item (same values, same results); buffers 64-byte aligned
+void iq_quant_avx2(const float* x, int K, void* out);
+size_t iq_quant_bytes(int K);
+void rows_dot_iq_pre_avx2(int code, const uint8_t* base, int K, int r0, int nrows, const void* qx, float* out);
 inline int iq_cpu_first() {  // DC_IQ1_S = 31 (upstream starts at 32, so IQ1_S ran in the scalar path); NCX_CPU_IQ1S=0: as upstream
     static const int c = [] { const char* v = std::getenv("NCX_CPU_IQ1S"); return v && std::atoi(v) == 0 ? 32 : 31; }();
     return c;

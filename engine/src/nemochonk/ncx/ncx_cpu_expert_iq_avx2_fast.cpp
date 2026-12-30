@@ -613,6 +613,14 @@ void rows_dot_iq_avx2_fast(int code, const uint8_t* base, int K, int r0, int nro
     dispatch_iq_m_avx2<1>(code, base, nsb, r0, nrows, qp, op);
 }
 
+void iq_quant_avx2(const float* x, int K, void* out) { quantize_q8k_avx2(x, K >> 8, static_cast<Q8KBlk*>(out)); }
+size_t iq_quant_bytes(int K) { return (size_t)(K >> 8) * sizeof(Q8KBlk); }
+void rows_dot_iq_pre_avx2(int code, const uint8_t* base, int K, int r0, int nrows, const void* qx, float* out) {
+    const Q8KBlk* qp[1] = {static_cast<const Q8KBlk*>(qx)};
+    float* op[1] = {out};
+    dispatch_iq_m_avx2<1>(code, base, K >> 8, r0, nrows, qp, op);
+}
+
 void rows_dot_iq_m_avx2_fast(int code, const uint8_t* base, int K, int r0, int nrows, const float* const* xs, int M, float* const* outs) {
     const int nsb = K >> 8;
     if ((K & 255) != 0 || nsb <= 0 || nsb > 32) return;
