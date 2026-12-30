@@ -1683,6 +1683,15 @@ __global__ void k_tab_patch(ExpDesc* tab, TabPatch p) {
 }
 void launch_tab_patch(ExpDesc* tab, const TabPatch& p, cudaStream_t st) { k_tab_patch<<<1, 16, 0, st>>>(tab, p); }
 void launch_wait_flag(const void* flag, uint32_t seq, cudaStream_t st, long long limit, void* late) { k_wait_flag<<<1, 1, 0, st>>>((const volatile uint32_t*)flag, seq, limit, (volatile uint32_t*)late); }
+__global__ void k_scatter_rows_dyn(const float* __restrict__ src, const int* __restrict__ pidx, const volatile int* count, float* __restrict__ y) {
+    const int r = blockIdx.x;
+    if (r >= *count) return;
+    const int p = pidx[r];
+    for (int j = threadIdx.x; j < 768; j += blockDim.x) y[(size_t)p * 768 + j] = src[(size_t)r * 768 + j];
+}
+void launch_scatter_rows_dyn(const float* src, const int* pidx, const void* count, int nmax, float* y, cudaStream_t st) {
+    k_scatter_rows_dyn<<<nmax, 256, 0, st>>>(src, pidx, (const volatile int*)count, y);
+}
 // NCX_TLOG (diagnostics): card clock (ns) into mapped host memory
 __global__ void k_tstamp(volatile unsigned long long* p) { unsigned long long t; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t)); *p = t; }
 void launch_tstamp(void* p, cudaStream_t st) { k_tstamp<<<1, 1, 0, st>>>((volatile unsigned long long*)p); }

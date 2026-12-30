@@ -2153,7 +2153,7 @@ struct Engine {
     long ahead_n = 0;
     std::vector<std::pair<int, int>> promo_q;  // (expert, slot): chosen, table updated, copy not yet issued
     int promo_q_slot = -1;
-    bool promo_defer = false;
+    bool promo_defer = false, dm_pend = false;
     std::vector<int> promo_ranked;  // state of enqueue_async_promos, kept so that a scan stopped by `take` goes on where it was
     size_t promo_i = 0;
     int promo_adm = 0;
@@ -2197,6 +2197,27 @@ struct Engine {
         tl_base = i >= 0 && i < n ? (long)i * 29 : -1;
         if (i == n) { CK(cudaStreamSynchronize(st)); if (FILE* f = std::fopen(tlog, "wb")) { std::fwrite(tl_h, sizeof(TL2), n * 29, f); std::fclose(f); } }
     }
+    // NCX_OPT bit 256 (T == 1): every MoE layer is queued completely, behind a gate, before the host has seen its ids; the host serves the ids of the older layer
+    // while the card already has the next one in its queue (a submission that arrives at an empty queue costs about 50 us under WDDM).
+    struct DmEnt { Layer* l; uint32_t ids_seq, gate_seq; };
+    DmEnt dm_q[32]; int dm_head = 0, dm_tail = 0;
+    const DmEnt* dm_cur = nullptr;      // the layer that is being served
+    int dm_lo = 1, dm_hi = 0;           // MoE layers whose kernels are queued but not served: their experts must not be evicted
+    int dm_window = std::getenv("NCX_DM_AHEAD") ? std::max(1, std::atoi(std::getenv("NCX_DM_AHEAD"))) : 1;
+    long dm_n = 0;
+    bool dm_ready() const { return dm_head != dm_tail && *(const volatile uint32_t*)fs_host == dm_q[dm_head & 31].ids_seq; }
+    void dm_serve() {  // ids -> classification, CPU batch (its last thread opens the gate) or open the gate at once, background copies
+        const DmEnt e = dm_q[dm_head & 31];
+        dm_cur = &e; dm_lo = e.l->moe_slot + 1;
+        run_moe_pool(*e.l, 1, 3);
+        if (pp.cjobs.empty()) { std::atomic_thread_fence(std::memory_order_release); *(volatile int*)(fs_host + 32) = 0; std::atomic_thread_fence(std::memory_order_seq_cst); *(volatile uint32_t*)(fs_host + 16) = e.gate_seq; }
+        pp.active = false;
+        promo_flush();
+        dm_cur = nullptr;
+        ++dm_head;
+        if (++dm_n == 1) std::fprintf(stderr, "[ncx] doorman: on (window %d)\n", dm_window);
+    }
+    void dm_pump() { while (dm_ready()) dm_serve(); }
     void ahead_finish() {
         if (!ahead_pend) return;
         ahead_pend = false;
@@ -5808,6 +5829,7 @@ int Engine::pick_victim_heat(const std::vector<char>& protect, uint32_t need) {
                 const double sc = gv < 0 ? -1.0 : (double)tier.heat[(size_t)gv] / (double)std::max<uint32_t>(1u, pack.experts[(size_t)gv].bytes);
                 const uint64_t lu = tier.last[(size_t)s];
                 if (!(sc < bs || (sc == bs && lu < bl))) continue;
+                if (gv >= 0 && gv / NEXP >= dm_lo && gv / NEXP <= dm_hi) continue;
                 if (pass == 0 && gv >= 0 && source_home(gv) == HOME_PACK) continue;
                 bs = sc; bl = lu; best = s;
             }
@@ -5827,6 +5849,7 @@ int Engine::pick_victim_heat(const std::vector<char>& protect, uint32_t need) {
             const uint32_t cap = tier.slot_cap[(size_t)s];
             if (cap < need) continue;
             const int gv = tier.slot_g[(size_t)s];
+            if (gv >= 0 && gv / NEXP >= dm_lo && gv / NEXP <= dm_hi) continue;
             if (skip_homeless && gv >= 0 && source_home(gv) == HOME_PACK) continue;
             const double sc = gv < 0 ? -1.0 : (double)tier.heat[(size_t)gv] / (double)std::max<uint32_t>(1u, pack.experts[(size_t)gv].bytes);
             const uint64_t lu = tier.last[(size_t)s];
@@ -6065,6 +6088,16 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         }
         CK(cudaEventSynchronize(ev_ids));
     } else if (pp.posted) {  // the card wrote ids + latent straight into host memory; poll the sequence number instead of the driver's event
+        if (dm_cur) {
+            if (dm_pend) { cpool->wait(); dm_pend = false; if (now_s() - ahead_t0 > 1.0) { std::fprintf(stderr, "[ncx] doorman: the CPU experts took longer than 1 s, the queued work is void\n"); std::exit(7); } }
+            const volatile uint32_t* df = (const volatile uint32_t*)fs_host;
+            const double td = now_s();
+            for (unsigned n = 1; *df != dm_cur->ids_seq; ++n) {
+                fs_pause();
+                if ((n & 4095) == 0 && now_s() - td > 5.0) { std::fprintf(stderr, "[ncx] doorman: the router ids did not arrive\n"); std::exit(7); }
+            }
+            std::atomic_thread_fence(std::memory_order_acquire);
+        } else {
         (void)cudaStreamQuery(st);  // Windows: hand the queued work to the card
         ahead_finish();
         const volatile uint32_t* f = (const volatile uint32_t*)fs_host;
@@ -6075,6 +6108,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         }
         std::atomic_thread_fence(std::memory_order_acquire);
         if (*f != fs_ids_seq) { std::fprintf(stderr, "[ncx] fast sync: the router ids did not arrive\n"); std::exit(7); }
+        }
     } else {
         CK(cudaEventSynchronize(ev_ids));
     }
@@ -6285,7 +6319,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     };
     int took = -1;
     promo_resume = false;
-    const bool multi = phase == 3 && T == 1 && use_cpu && async_promo && missing.empty() && cpu_list.size() >= 2;
+    const bool multi = phase == 3 && T == 1 && use_cpu && async_promo && missing.empty() && cpu_list.size() >= 2 && !dm_cur;
     if (multi && opt(32)) {
         bool any = false;
         for (int e : cpu_list) {
@@ -6347,6 +6381,13 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         ++ab_bat;
         const bool cpu_gate = phase == 3 && decode_like && fs_gate && cpu_mapped && T <= 8 && opt(2);
         cpool->set_opt(opt(65536), opt(131072));  // NCX_OPT 65536 = W2 of a single expert in two halves, 131072 = IQ2 signs without table
+        if (dm_cur) {
+            std::memcpy(h_cpidx_m, cpair.data(), cpair.size() * 4);
+            *(volatile int*)(fs_host + 32) = (int)cjobs.size();
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            dm_pend = true; ahead_t0 = now_s();
+            cpool->submit(cjobs.data(), (int)cjobs.size(), (volatile uint32_t*)(fs_host + 16), dm_cur->gate_seq);
+        } else
         cpool->submit(cjobs.data(), (int)cjobs.size(), cpu_gate ? (volatile uint32_t*)(fs_host + 16) : nullptr, fs_gate_seq + 1);
     }
     if (took >= 0) {  // after the submit: the CPU starts first, the copy is the first of this layer on stc
@@ -7191,8 +7232,13 @@ void Engine::forward(const int* ids, int T) {
     if (T == 1) { tl_host(28, 0); tl_card(28, 0); }
     int ahead_layers = 0;
     for (const auto& q : L) if (q.ffn == 2) ahead_layers = std::max(ahead_layers, q.moe_slot + 1);
+    const bool dm_on = T == 1 && opt(256) && fs_ids && fs_gate && cpool && cpu_mapped && cpu_experts_on && async_promo && !tier.full && !peer && !pp_on && !direct_pin_ok && !sm120_overlap_ok &&
+                       cpu_max_pinned >= TOPK && cpu_max_pageable >= TOPK && taps_dir.empty() && !sub_cb && !tap_cb && !pred_log && (!prof || prof_ahead) && !ht_on;
+    dm_lo = 1; dm_hi = 0;
     auto run_layer = [&](Layer& l) {
+        const bool dm = dm_on && l.ffn == 2;
         if (l.ffn == 2) { tl_host(l.moe_slot, 0); tl_card(l.moe_slot, 0); }
+        if (dm) dm_hi = l.moe_slot;  // from here on its table may be flushed and its kernels queued
         if (pred_log && l.ffn == 2) { std::memcpy(pl_prev, pl_h, sizeof(pl_h)); std::memcpy(pl_prevw, pl_hw, sizeof(pl_hw)); pl_have = pl_slot; }
         auto route_topk = [&](cudaStream_t st_cur) {
             if (l.moe_slot == 0) learn_now = !learn_file.empty() && T <= 8 && !pp_on && !peer && (learn_step++ & 7) == 0;
@@ -7399,6 +7445,7 @@ void Engine::forward(const int* ids, int T) {
                 run_moe_pool(l, T, 1);
                 tl_card(l.moe_slot, 2);
                 hts(1);
+                if (dm && pp.posted) dm_pump();
             } else if (spec_tail) {
                 // sp-moe: the routed tail (combine, norm, up projection) is queued right behind the early expert launch, BEFORE the host has looked at the ids; a layer whose ids
                 // show a miss repeats combine + tail after the miss work. The mixer runs on the 2nd stream meanwhile, so the routed chain is no longer the critical path.
@@ -7438,6 +7485,7 @@ void Engine::forward(const int* ids, int T) {
         if (ov) tl(l, 2);
         if (ov) CK(cudaStreamWaitEvent(st, ev_join, 0));
         else if (l.mixer) mixer_body(l, fuse_mix_ffn);
+        if (dm_on) dm_pump();
         hts(2);
         if (l.ffn == 1) {
             if (!ffn_in_ready) nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, T, H, R, EPS, st, pack.is_gguf, nullptr);
@@ -7463,9 +7511,18 @@ void Engine::forward(const int* ids, int T) {
             if (late_write) { if (!(dbgp & 8)) qlin_act(l.sh_w2, d_shared_inter, T, d_shared_out); }
             else qlin_write(l.sh_w2, d_shared_inter, T, true, l.f_write, l.f_ret, d_shared_out, d_routed_out);
             hts(3);
-            if (defer_pool) {  // routed tail: the copies issued before the mixer have had the mixer + shared expert to finish
             pmark("shared");
             tl_card(l.moe_slot, 3);
+            if (defer_pool && dm) {
+                if (!pp.posted) { std::fprintf(stderr, "[ncx] doorman: internal error\n"); std::exit(7); }
+                dm_pump();
+                ncx::launch_wait_flag(fs_dev + 16, ++fs_gate_seq, st, 2400000000ll, fs_dev + 20);
+                ncx::launch_scatter_rows_dyn(d_ycpu_m, d_cpidx_m, fs_dev + 32, TOPK, xs.y, st);
+                ncx::launch_expert_combine(xs.y, d_topk_wts, T, TOPK, d_zroute, st);
+                nc_rmsnorm_bf16(d_zroute, l.latent_norm, d_znorm, T, LAT, EPS, st);
+                bf16_linear(d_znorm, l.up, d_routed_out, T, H, LAT);
+                pmark("moe_norm_up");
+            } else if (defer_pool) {  // routed tail: the copies issued before the mixer have had the mixer + shared expert to finish
                 run_moe_pool(l, T, 3);  // wait for the router ids (the mixer + shared expert are queued), classify, start the copies / CPU experts
                 hts(4);
                 ahead_ok = pp.posted && fs_gate && l.moe_slot + 1 < ahead_layers && (!prof || prof_ahead) && !sub_cb && !tap_cb && !pred_log;
@@ -7491,6 +7548,12 @@ void Engine::forward(const int* ids, int T) {
         }
         pmark(l.ffn == 1 ? "ffn_dense" : (l.ffn == 2 ? "ffn_moe_rest" : "other"));
         if (l.ffn == 2) { tl_card(l.moe_slot, 4); tl_host(l.moe_slot, 1); }
+        if (dm) {
+            (void)cudaStreamQuery(st);  // Windows: hand the queued work to the card
+            dm_q[dm_tail++ & 31] = {&l, fs_ids_seq, fs_gate_seq};
+            dm_pump();
+            while (dm_tail - dm_head > dm_window) dm_serve();
+        }
         hts(6);
         if (ht_on && T == 1 && l.ffn == 2 && defer_pool) {
             ht_acc[0] += ht_t[1] - ht_t[0]; ht_acc[1] += ht_t[2] - ht_t[1]; ht_acc[2] += ht_t[3] - ht_t[2]; ht_acc[3] += ht_t[4] - ht_t[3];
@@ -7640,6 +7703,11 @@ void Engine::forward(const int* ids, int T) {
         ++i;
     }
     ahead_finish();  // normally already done: the last MoE layer never runs ahead
+    if (dm_on) {
+        while (dm_head != dm_tail) dm_serve();
+        if (dm_pend) { cpool->wait(); dm_pend = false; }
+        dm_lo = 1; dm_hi = 0;
+    }
     if (pf_pending) { CK(cudaStreamWaitEvent(st, ev_pfj, 0)); pf_pending = false; }
     if (use_wstep) flush_wstep(readout, final_norm, d_final_h, nullptr, nullptr, nullptr);
     else nc_wide_read_rmsnorm(d_streams, readout, final_norm, d_final_h, T, H, R, EPS, st, pack.is_gguf, nullptr);
