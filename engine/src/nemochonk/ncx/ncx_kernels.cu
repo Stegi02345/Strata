@@ -1470,6 +1470,7 @@ void launch_slice_out_h_f32(const __half* c, int M, int nn, int N, int n0, float
 #endif
 #include "ncx_pp_trunk.cuh"
 #include "ncx_gin_sm86.cuh"  // Ampere: GDP input projection for raw IQ weights (decode + prefill)
+#include "ncx_gemv_sm86.cuh"  // Ampere: LM head + shared expert for raw IQ weights (decode, one row)
 #include "ncx_pp_trunk_dp4a.cuh"
 #include "ncx_qsub_trunk.cuh"
 #include "ncx_hip_trunk.cuh"
@@ -2645,6 +2646,22 @@ void launch_gemv_iq_f32(int code, const uint8_t* raw, const __nv_bfloat16* x, in
     }
 #endif
     k_gemv_iq<float><<<(N + 7) / 8, 256, 0, st>>>(code, raw, x, M, N, K, 0, 0.0f, y);
+}
+
+bool launch_head_sm86(int code, const uint8_t* raw, const __nv_bfloat16* x, int N, int K, float* y, cudaStream_t st) {
+#if defined(STRATA_USE_HIP)
+    return false;
+#else
+    return gemv86::launch_head(code, raw, x, N, K, y, st);
+#endif
+}
+bool launch_shared_sm86(int c1, const uint8_t* r1, int N1, int K1, int c2, const uint8_t* r2, int N2, int K2, const __nv_bfloat16* x, float cs,
+                        __nv_bfloat16* mid, __nv_bfloat16* y, cudaStream_t st) {
+#if defined(STRATA_USE_HIP)
+    return false;
+#else
+    return gemv86::launch_pair(c1, r1, N1, K1, c2, r2, N2, K2, x, cs, mid, y, st);
+#endif
 }
 
 void launch_gdp_in_iq6(const int codes[4], const uint8_t* const raws[4], const int ns[4],

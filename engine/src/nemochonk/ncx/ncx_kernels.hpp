@@ -279,6 +279,10 @@ void launch_decode_iq_h(int code, const uint8_t* src, int rows, int cols, __half
 void launch_decode_iq_to_q8_64(int code, const uint8_t* src, int rows, int cols, int8_t* wq, float* wsc, cudaStream_t st);
 void launch_gemv_iq_bf16(int code, const uint8_t* raw, const __nv_bfloat16* x, int M, int N, int K, bool act, float cs, __nv_bfloat16* y, cudaStream_t st);
 void launch_gemv_iq_f32(int code, const uint8_t* raw, const __nv_bfloat16* x, int M, int N, int K, float* y, cudaStream_t st);
+// Ampere, one row; false = not this card / format / shape (nothing launched)
+bool launch_head_sm86(int code, const uint8_t* raw, const __nv_bfloat16* x, int N, int K, float* y, cudaStream_t st);
+bool launch_shared_sm86(int c1, const uint8_t* r1, int N1, int K1, int c2, const uint8_t* r2, int N2, int K2, const __nv_bfloat16* x, float cs,
+                        __nv_bfloat16* mid, __nv_bfloat16* y, cudaStream_t st);
 void launch_gdp_in_iq6(const int codes[4], const uint8_t* const raws[4], const int ns[4],
                        const __nv_bfloat16* w_decay, int n_decay, const __nv_bfloat16* w_beta, int n_beta,
                        const __nv_bfloat16* x, int M, int K, __nv_bfloat16* dst, cudaStream_t st);

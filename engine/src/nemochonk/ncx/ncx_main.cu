@@ -1785,10 +1785,17 @@ struct Engine {
         if (extra) nc_wide_write(d_streams, extra, ybuf, wp, rp, MAX_FORGET, T, H, R, st, pack.is_gguf);
         else nc_wide_write(d_streams, ybuf, nullptr, wp, rp, MAX_FORGET, T, H, R, st, pack.is_gguf);
     }
+    // shared expert w1 + w2 of one row in two launches; false = nothing launched. NCX_OPT bits: 512 here, 1024 for the LM head below
+    bool shared_sm86(const Layer& l, int T) {
+        return T == 1 && opt(512) && l.sh_w1.is_iq() && l.sh_w2.is_iq() &&
+               ncx::launch_shared_sm86(l.sh_w1.code, l.sh_w1.raw, l.sh_w1.N, l.sh_w1.K, l.sh_w2.code, l.sh_w2.raw, l.sh_w2.N, l.sh_w2.K,
+                                       d_ffn_in, CLAMP, d_shared_inter, d_shared_out, st);
+    }
     // y[M,N] (float) = W x[M,K]
     void qlin_f32(const QLin& w, const bf16* x, int M, float* y) {
         if (w.bf) { bf16_linear(x, w.bf, y, M, w.N, w.K); return; }
         if (w.is_iq()) {
+            if (M == 1 && opt(1024) && ncx::launch_head_sm86(w.code, w.raw, x, w.N, w.K, y, st)) return;
             if (M <= 8) { ncx::launch_gemv_iq_f32(w.code, w.raw, x, M, w.N, w.K, y, st); return; }
             constexpr int NCH = 32768;
             if (!d_lm_scratch) {
@@ -7190,8 +7197,10 @@ void Engine::forward(const int* ids, int T) {
     auto shared_early = [&](Layer& l) {
         if (!sh_early_on || fuse_decode_ok(T) || (dbgp & 8)) return;
         if (!ffn_in_ready) nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, T, H, R, EPS, st, pack.is_gguf, nullptr);
-        qlin(l.sh_w1, d_ffn_in, T, d_shared_inter);
-        qlin_act(l.sh_w2, d_shared_inter, T, d_shared_out);
+        if (!shared_sm86(l, T)) {
+            qlin(l.sh_w1, d_ffn_in, T, d_shared_inter);
+            qlin_act(l.sh_w2, d_shared_inter, T, d_shared_out);
+        }
         sh_early_done = true;
     };
     static const bool ht_on = std::getenv("NCX_HT") != nullptr;
@@ -7509,10 +7518,11 @@ void Engine::forward(const int* ids, int T) {
             hts(3);
         } else if (l.ffn == 2) {
             if (!ffn_in_ready) nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, T, H, R, EPS, st, pack.is_gguf, nullptr);
-            if (!(dbgp & 8)) qlin(l.sh_w1, d_ffn_in, T, d_shared_inter);
-            if (sub_cb) { sub_cb("ffn_in", d_ffn_in, (size_t)T * H * 2); sub_cb("shared_inter", d_shared_inter, (size_t)T * IDIM * 2); }
             const bool late_write = defer_pool || peer || use_wstep;  // the routed output is produced after the shared expert (or deferred via wide_step)
-            if (late_write) { if (!(dbgp & 8)) qlin_act(l.sh_w2, d_shared_inter, T, d_shared_out); }
+            const bool sh86 = late_write && !(dbgp & 8) && shared_sm86(l, T);
+            if (!(dbgp & 8) && !sh86) qlin(l.sh_w1, d_ffn_in, T, d_shared_inter);
+            if (sub_cb) { sub_cb("ffn_in", d_ffn_in, (size_t)T * H * 2); sub_cb("shared_inter", d_shared_inter, (size_t)T * IDIM * 2); }
+            if (late_write) { if (!(dbgp & 8) && !sh86) qlin_act(l.sh_w2, d_shared_inter, T, d_shared_out); }
             else qlin_write(l.sh_w2, d_shared_inter, T, true, l.f_write, l.f_ret, d_shared_out, d_routed_out);
             hts(3);
             pmark("shared");
