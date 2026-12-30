@@ -5716,6 +5716,16 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     }
     const double ht_b = prof ? now_s() : 0;
     const int base_g = l.moe_slot * NEXP;
+    static FILE* const route_log = std::getenv("NCX_ROUTE_LOG") ? std::fopen(std::getenv("NCX_ROUTE_LOG"), "ab") : nullptr;  // decode rows: int16 layer + the 10 ids in rank order
+    if (route_log && decode_like) {
+        for (int t = 0; t < T; ++t) {
+            int16_t r[1 + TOPK];
+            r[0] = (int16_t)l.moe_slot;
+            for (int k = 0; k < TOPK; ++k) r[1 + k] = (int16_t)h_ids[t * TOPK + k];
+            std::fwrite(r, 2, 1 + TOPK, route_log);
+        }
+        if (l.moe_slot == 0) std::fflush(route_log);
+    }
     // P16 fast path: on phase 5 (spec_tail), if every routed expert is already resident in VRAM and pp.early already ran them,
     // return immediately without scanning/rebuilding by_e or touching missing/cpu_list!
     if (phase == 5 && pp.early && !peer) {
