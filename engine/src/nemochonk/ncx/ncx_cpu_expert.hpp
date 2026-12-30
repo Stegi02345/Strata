@@ -58,7 +58,8 @@ public:
     // split: W2 in two column halves, so that its first half starts when the first half of W1 is done (default on; batches of one
     // expert, AVX2 IQ kernels only; bit-identical results). sgn_vec: IQ2_XXS / IQ2_XS signs computed
     // instead of loaded from a table (default on, bit-identical). Both take effect at the next submit().
-    void set_opt(bool split, bool sgn_vec);
+    // sb_vec: IQ1_S .. IQ3_XXS indices, signs and scales prepared per superblock (default on, bit-identical).
+    void set_opt(bool split, bool sgn_vec, bool sb_vec = true);
 
     struct Impl;
 private:

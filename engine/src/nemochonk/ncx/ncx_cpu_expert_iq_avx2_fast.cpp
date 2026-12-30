@@ -12,6 +12,7 @@
 
 namespace ncx::cpux {
 bool iq_sgn_vec = true;
+bool iq_sb_vec = true;
 namespace {
 
 inline float h2f_avx2(uint16_t h) {
@@ -632,11 +633,13 @@ void rows_q80_m_avx2(const uint8_t* base, int nsb, int r0, int nrows, const Q8KB
     }
 }
 
+#include "ncx_cpu_expert_iq_sb.inc"
 inline int sv_code(int code) { return iq_sgn_vec && (code == DC_IQ2_XXS || code == DC_IQ2_XS) ? SV + code : code; }
 
 template <int M>
 void dispatch_iq_m_avx2(int code, const uint8_t* base, int nsb, int r0, int nrows, const Q8KBlk* const* qx, float* const* outs) {
     if constexpr (M == 1) {
+        if (iq_sb_vec && rows_iq_sb(code, base, nsb, r0, nrows, qx[0], outs[0], WholeIq{})) return;
         switch (sv_code(code)) {
             case DC_IQ1_S: rows_iq1s_1_avx2(base, nsb, r0, nrows, qx[0], outs[0]); return;
             case DC_IQ1_M: rows_iq1m_1_avx2(base, nsb, r0, nrows, qx[0], outs[0]); return;
@@ -690,6 +693,7 @@ void rows_dot_iq_half_avx2(int code, const uint8_t* base, int K, int r0, int nro
     const Q8KBlk* q = static_cast<const Q8KBlk*>(qx);
     const HalfIq hf{st, half};
     const int nsb = K >> 8;
+    if (iq_sb_vec && rows_iq_sb(code, base, nsb, r0, nrows, q, out, hf)) return;
     switch (sv_code(code)) {
         case DC_IQ1_S:   rows_iq1s_1_avx2(base, nsb, r0, nrows, q, out, hf); break;
         case DC_IQ1_M:   rows_iq1m_1_avx2(base, nsb, r0, nrows, q, out, hf); break;

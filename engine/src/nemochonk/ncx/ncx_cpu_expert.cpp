@@ -243,7 +243,7 @@ struct NcxCpuExpertPool::Impl {
     int p1_cap = 0;
     // split W2 (batch of one expert; no gain from two on, there the wait is short): columns 0..2047 need only W1 rows 0..2047.
     // The right half of a row block goes on from the float sums of the left half (st_buf).
-    bool split_on = true, split = false, sgn_vec = true;
+    bool split_on = true, split = false, sgn_vec = true, sb_vec = true;
     std::atomic<int> half_left[2], lo_open[P2_ITEMS / 2];  // W1 items left per half (+1: input not ready); left half of a row block not done
     std::vector<float> st_buf;                             // [768][8]
 
@@ -572,7 +572,7 @@ bool NcxCpuExpertPool::set_int8(bool on) {
 }
 bool NcxCpuExpertPool::int8() const { return p_->use_q; }
 void NcxCpuExpertPool::set_grouping(bool on) { p_->group = on; }
-void NcxCpuExpertPool::set_opt(bool split, bool sgn_vec) { p_->split_on = split; p_->sgn_vec = sgn_vec; }
+void NcxCpuExpertPool::set_opt(bool split, bool sgn_vec, bool sb_vec) { p_->split_on = split; p_->sgn_vec = sgn_vec; p_->sb_vec = sb_vec; }
 
 void NcxCpuExpertPool::submit(const NcxCpuExpertJob* jobs, int n, volatile uint32_t* gate, uint32_t gate_seq) {
     Impl& I = *p_;
@@ -674,7 +674,8 @@ void NcxCpuExpertPool::submit(const NcxCpuExpertJob* jobs, int n, volatile uint3
     I.split = false;
 #if defined(NCX_CPUX_HAVE_X86)
     static const bool qonce = !std::getenv("NCX_CPU_QONCE") || std::atoi(std::getenv("NCX_CPU_QONCE")) != 0;
-    iq_sgn_vec = I.sgn_vec;
+    iq_sgn_vec = I.sgn_vec; iq_sb_vec = I.sb_vec;
+    if (static bool said = false; !said && iq_sb_vec && I.dot == rows_dot_avx2 && iq_cpu_fast()) { said = true; std::fprintf(stderr, "[ncx] CPU experts: IQ kernels with per-superblock preparation (NCX_OPT 67108864)\n"); }
     if (qonce && I.dot == rows_dot_avx2 && iq_cpu_fast() && !I.use_q) {
         I.pre = true;
         I.pq1 = iq_quant_bytes(W1_COLS); I.pq2 = iq_quant_bytes(W2_COLS);

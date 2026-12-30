@@ -3903,7 +3903,7 @@ void Engine::setup_experts() {
         if (thr > 0) {
             const size_t cpu_t = (size_t)std::max(1, std::min(Tmax, 8));  // CPU experts only run on decode_like (T <= 8): saves ~60 MiB VRAM vs sizing to Tmax=2048
             cpool.reset(new ncx::NcxCpuExpertPool(thr, pack.e8p));
-            cpool->set_opt(opt(65536), opt(131072));  // also for the calibration runs below
+            cpool->set_opt(opt(65536), opt(131072), opt(67108864));  // also for the calibration runs below
             h_lat.assign(cpu_t * LAT, 0);
             h_zf.assign(cpu_t * LAT, 0.f);
             h_ycpu.assign(cpu_t * TOPK * LAT, 0.f);
@@ -6424,7 +6424,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         }
         ++ab_bat;
         const bool cpu_gate = phase == 3 && decode_like && fs_gate && cpu_mapped && T <= 8 && opt(2);
-        cpool->set_opt(opt(65536), opt(131072));  // NCX_OPT 65536 = W2 of a single expert in two halves, 131072 = IQ2 signs without table
+        cpool->set_opt(opt(65536), opt(131072), opt(67108864));  // NCX_OPT 65536 = W2 of a single expert in two halves, 131072 = IQ2 signs without table, 67108864 = IQ1/IQ2 kernels with per-superblock index/sign/scale preparation
         if (dm_cur) {
             std::memcpy(h_cpidx_m, cpair.data(), cpair.size() * 4);
             *(volatile int*)(fs_host + 32) = (int)cjobs.size();

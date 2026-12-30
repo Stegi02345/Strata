@@ -141,6 +141,7 @@ void iq_quant_avx2(const float* x, int K, void* out);
 size_t iq_quant_bytes(int K);
 void rows_dot_iq_pre_avx2(int code, const uint8_t* base, int K, int r0, int nrows, const void* qx, float* out);
 extern bool iq_sgn_vec;  // IQ2_XXS / IQ2_XS, one token: sign vectors computed instead of loaded from a table (same results); set between batches only
+extern bool iq_sb_vec;   // IQ1_S .. IQ3_XXS, one token: indices, signs and scales prepared per superblock (same results); set between batches only
 // left (half 0) or right (half 1) half of the columns, codes IQ1_S .. IQ4_XS, even nrows. half 0 writes st [nrows][8], half 1 reads it and writes out
 void rows_dot_iq_half_avx2(int code, const uint8_t* base, int K, int r0, int nrows, const void* qx, float* out, int half, float* st);
 // all-zero groups of 8 inside the 32-blocks that are not skipped; *act8 += groups in those blocks (NCX_CPU_TRACE)
