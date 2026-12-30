@@ -1676,6 +1676,11 @@ __global__ void k_wait_flag(const volatile uint32_t* flag, uint32_t seq) {
     __threadfence_system();
 }
 void launch_wait_flag(const void* flag, uint32_t seq, cudaStream_t st) { k_wait_flag<<<1, 1, 0, st>>>((const volatile uint32_t*)flag, seq); }
+__global__ void k_tab_patch(ExpDesc* tab, TabPatch p) {
+    const int i = threadIdx.x;
+    if (i < p.n) tab[p.idx[i]] = p.d[i];
+}
+void launch_tab_patch(ExpDesc* tab, const TabPatch& p, cudaStream_t st) { k_tab_patch<<<1, 16, 0, st>>>(tab, p); }
 // NCX_TLOG (diagnostics): card clock (ns) into mapped host memory
 __global__ void k_tstamp(volatile unsigned long long* p) { unsigned long long t; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t)); *p = t; }
 void launch_tstamp(void* p, cudaStream_t st) { k_tstamp<<<1, 1, 0, st>>>((volatile unsigned long long*)p); }

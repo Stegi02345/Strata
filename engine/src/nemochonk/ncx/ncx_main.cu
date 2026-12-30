@@ -739,6 +739,24 @@ struct Engine {
     }
     void tab_flush(int slot) {
         if (!d_tab_all || !tab_dirty[(size_t)slot]) return;
+        if (opt(4)) {
+            ncx::TabPatch tp; tp.n = 0;
+            for (int e = 0; e < NEXP; ++e) {
+                const size_t g = (size_t)slot * NEXP + e;
+                const int r = tier.res[g];
+                const uint8_t* b = (r >= 0 && r < tier.nhot_active) ? tier.d_pool + tier.slot_off[(size_t)r] : nullptr;
+                if (h_tab_all[g].base == b) continue;
+                if (tp.n == 16) { tp.n = 17; break; }
+                h_tab_all[g] = h_tab_meta[g];
+                h_tab_all[g].base = b;
+                tp.idx[tp.n] = e; tp.d[tp.n++] = h_tab_all[g];
+            }
+            if (tp.n <= 16) {
+                if (tp.n) ncx::launch_tab_patch(d_tab_all + (size_t)slot * NEXP, tp, st);
+                tab_dirty[(size_t)slot] = 0;
+                return;
+            }
+        }
         tab_build_layer(slot);
         CK(cudaMemcpyAsync(d_tab_all + (size_t)slot * NEXP, h_tab_all.data() + (size_t)slot * NEXP, (size_t)NEXP * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice, st));
         tab_dirty[(size_t)slot] = 0;
