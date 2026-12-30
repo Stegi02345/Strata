@@ -347,4 +347,7 @@ bool launch_dsa_topk_sm86(const __nv_bfloat16* q, const __nv_bfloat16* w, const 
 void launch_dsa_attn_sm86(const __nv_bfloat16* q, const __nv_bfloat16* kc, const __nv_bfloat16* vc, const int32_t* sparse, int len, float* po, float* pm,
                           __nv_bfloat16* out, cudaStream_t st);  // leaves out quantised for launch_dsa_out_sm86
 void launch_dsa_out_sm86(const uint8_t* wo, __nv_bfloat16* y, float* streams, const float* wp, const float* rp, cudaStream_t st);
+// Ampere, one row (ncx_mixout_sm86.cuh); false = nothing launched. ffn_nw != null: also ffn_in = norm of the new streams
+bool launch_mixer_out_sm86(int code, const uint8_t* raw, const __nv_bfloat16* x, int N, int K, __nv_bfloat16* y, float* streams, const float* wp, const float* rp,
+                           const float* ffn_rp, const __nv_bfloat16* ffn_nw, __nv_bfloat16* ffn_in, float eps, cudaStream_t st);
 }  // namespace ncx

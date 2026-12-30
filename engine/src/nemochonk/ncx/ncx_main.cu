@@ -726,6 +726,7 @@ struct Engine {
     // 32 = of two or more missing experts, the first one that is promoted anyway (pinned home) runs on the card
     // 8388608 = one Ampere launch for w1 + w2 of the routed experts of a decode row (ncx_exp_sm86.cuh)
     // 1048576 = Ampere kernels of the DSA layers, the stream norm before the mixer and the GDP step (ncx_dsa_sm86.cuh)
+    // 33554432 = mixer output + stream write + FFN norm in one launch (ncx_mixout_sm86.cuh)
     // NCX_AB=<mask>: the bits (1 = NCX_AHEAD) that alternate on / off inside one run (measurement only)
     int opt_mask = std::getenv("NCX_OPT") ? std::atoi(std::getenv("NCX_OPT")) : ~256;  // 256 (doorman) was measured slower: off
     // 536870912 (with NCX_PAR=1): early experts on a second stream beside the mixer
@@ -7315,6 +7316,10 @@ void Engine::forward(const int* ids, int T) {
         } else if (use_wstep && l.ffn == 0) {
             qlin(wo, m_in, T, d_mixer);
             pw = {d_mixer, nullptr, l.a_write, l.a_ret};
+        } else if (T == 1 && opt(33554432) && opt(524288) && wo.raw && pack.is_gguf && !sub_cb && (l.mixer == 1 ? wo.is_iq() : dsa_oq && l.ffn != 0) &&
+                   ncx::launch_mixer_out_sm86(wo.code, wo.raw, m_in, wo.N, wo.K, d_mixer, d_streams, l.a_write, l.a_ret,
+                                              l.f_read, l.ffn != 0 ? l.ffn_norm : nullptr, d_ffn_in, EPS, st)) {
+            ffn_in_ready = l.ffn != 0;
         } else if (l.mixer == 2 && dsa_oq) {
             ncx::launch_dsa_out_sm86(wo.raw, d_mixer, d_streams, l.a_write, l.a_ret, st);
         } else {
