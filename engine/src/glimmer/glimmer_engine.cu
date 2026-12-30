@@ -2176,6 +2176,9 @@ struct GlimmerEngine::Impl {
         }
     }
 
+    int graph_retry_wait = 0;     // steps until the next capture attempt after a low-VRAM skip
+    bool graph_skip_logged = false;
+
     template <typename Fn>
     bool run_or_capture_graph(int dev, cudaStream_t stream,
                               cudaGraphExec_t& exec, uint8_t& state, Fn&& body,
@@ -2187,16 +2190,29 @@ struct GlimmerEngine::Impl {
             body();
             return true;
         }
+        if (state < 2 && graph_retry_wait > 0) {
+            --graph_retry_wait;
+            return false;
+        }
         if (state < 2) {
             state = 2;
+            size_t free_before = 0, total_before = 0;
+            if (cudaMemGetInfo(&free_before, &total_before) != cudaSuccess) (void)cudaGetLastError();
 #ifdef _WIN32
             // #11509: Avoid pushing tight Windows WDDM cards into Shared GPU Memory thrashing during graph capture/upload.
-            {
-                size_t free_b = 0, total_b = 0;
-                if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < (768ull << 20)) {
-                    (void)cudaGetLastError();
-                    return false;
+            // Not final: VRAM may be freed later, so try again after a while.
+            // Measured on sm_86 without a drafter: 670-820 kernel nodes take at most 6 MiB per graph, so 64 MiB free is enough there.
+            const bool small_graphs = (model.num_gpus == 1 && ws[0].sm_major == 8 && ws[0].sm_minor == 6 && !model.df_cfg.enabled);
+            const size_t need_mib = (flags.graph_min_free_mib >= 0) ? static_cast<size_t>(flags.graph_min_free_mib)
+                                                                    : (small_graphs ? 64u : 768u);
+            if (free_before < (need_mib << 20)) {
+                if (!graph_skip_logged) {
+                    std::fprintf(stderr, "[glimmer] cuda_graph: off for now, %zu MiB free, %zu MiB needed\n", free_before >> 20, need_mib);
+                    graph_skip_logged = true;
                 }
+                state = 1;
+                graph_retry_wait = 256;
+                return false;
             }
 #endif
             cudaGraph_t g = nullptr;
@@ -2222,11 +2238,18 @@ struct GlimmerEngine::Impl {
                             cudaGraphExecDestroy(exec);
                             cudaGraphDestroy(g);
                             exec = nullptr;
-                        } else if (out_raw_graph != nullptr) {
-                            if (*out_raw_graph) cudaGraphDestroy(*out_raw_graph);
-                            *out_raw_graph = g;
                         } else {
-                            cudaGraphDestroy(g);
+                            size_t n_nodes = 0, free_after = 0, total_after = 0;
+                            (void)cudaGraphGetNodes(g, nullptr, &n_nodes);
+                            (void)cudaMemGetInfo(&free_after, &total_after);
+                            std::fprintf(stderr, "[glimmer] cuda_graph: captured, %zu nodes, %.1f MiB VRAM, %zu MiB free\n", n_nodes,
+                                         (static_cast<double>(free_before) - static_cast<double>(free_after)) / (1024.0 * 1024.0), free_after >> 20);
+                            if (out_raw_graph != nullptr) {
+                                if (*out_raw_graph) cudaGraphDestroy(*out_raw_graph);
+                                *out_raw_graph = g;
+                            } else {
+                                cudaGraphDestroy(g);
+                            }
                         }
                     } else {
                         cudaGraphDestroy(g);
