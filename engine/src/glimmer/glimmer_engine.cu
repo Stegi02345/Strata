@@ -3927,11 +3927,11 @@ struct GlimmerEngine::Impl {
             }
         }
 
-        const int ntot = cnt[tiled86::kQ4K] + cnt[tiled86::kQ6K] + cnt[tiled86::kQ3K] + cnt[tiled86::kQ2K] + cnt[tiled86::kIQ4XS];
+        const int ntot = cnt[tiled86::kQ4K] + cnt[tiled86::kQ6K] + cnt[tiled86::kQ3K] + cnt[tiled86::kQ2K] + cnt[tiled86::kIQ4XS] + cnt[tiled86::kQ5K];
         if (ntot > 0) {
             std::fprintf(stderr,
-                         "[glimmer] sm86_tiled: %d Q4_K + %d Q6_K + %d Q3_K + %d Q2_K + %d IQ4_XS (%.2f GiB, +0.0 MiB) in %.0f ms\n",
-                         cnt[tiled86::kQ4K], cnt[tiled86::kQ6K], cnt[tiled86::kQ3K], cnt[tiled86::kQ2K], cnt[tiled86::kIQ4XS],
+                         "[glimmer] sm86_tiled: %d Q4_K + %d Q6_K + %d Q3_K + %d Q2_K + %d IQ4_XS + %d Q5_K (%.2f GiB, +0.0 MiB) in %.0f ms\n",
+                         cnt[tiled86::kQ4K], cnt[tiled86::kQ6K], cnt[tiled86::kQ3K], cnt[tiled86::kQ2K], cnt[tiled86::kIQ4XS], cnt[tiled86::kQ5K],
                          static_cast<double>(total_bytes) / (1024.0 * 1024.0 * 1024.0),
                          (now_sec() - t0) * 1000.0);
         }
@@ -5130,8 +5130,8 @@ struct GlimmerEngine::Impl {
             return;
         }
         if (T >= 1 && T <= 3 &&
-            lw.wffn_gate.sm86_tiled_kind == tiled86::kQ4K &&
-            lw.wffn_up.sm86_tiled_kind == tiled86::kQ4K &&
+            tiled86::is_k45(lw.wffn_gate.sm86_tiled_kind) &&
+            lw.wffn_up.sm86_tiled_kind == lw.wffn_gate.sm86_tiled_kind &&
             lw.wffn_gate.n_out == ff_dim && lw.wffn_up.n_out == ff_dim &&
             (ff_dim & 31) == 0) {
             const bool can_quant_dn = !is_float_qtype(lw.wffn_down.qtype) && ((ff_dim & 31) == 0);
@@ -5145,8 +5145,8 @@ struct GlimmerEngine::Impl {
                 w.q8_1_valid = true;
                 w.x_f16_fmt = ActBufFormat::Invalid;
             }
-            if (!tiled86::launch_q4k_tiled_ffn_gu_gemv(
-                    lw.wffn_gate.d_ptr, lw.wffn_up.d_ptr, w.q8_1,
+            if (!tiled86::launch_k45_tiled_ffn_gu_gemv(
+                    lw.wffn_gate.sm86_tiled_kind, lw.wffn_gate.d_ptr, lw.wffn_up.d_ptr, w.q8_1,
                     w.ffn_act, w.ffn_q8_1, H, ff_dim, T, direct_q8_dn, w.stream)) {
                 throw std::runtime_error("tiled86::launch_q4k_tiled_ffn_gu_gemv failed on layer " + std::to_string(l));
             }
@@ -5335,7 +5335,7 @@ struct GlimmerEngine::Impl {
         const bool can_r4_tiled_gu = (r4_tiled_ptr(lw.wffn_gate) != nullptr &&
                                       r4_tiled_ptr(lw.wffn_up) != nullptr);
         const bool can_inp_tiled_gu = (lw.wffn_gate.sm86_tiled_kind == lw.wffn_up.sm86_tiled_kind &&
-                                       (lw.wffn_gate.sm86_tiled_kind == tiled86::kQ4K ||
+                                       (tiled86::is_k45(lw.wffn_gate.sm86_tiled_kind) ||
                                         lw.wffn_gate.sm86_tiled_kind == tiled86::kQ3K ||
                                         lw.wffn_gate.sm86_tiled_kind == tiled86::kQ2K ||
                                         lw.wffn_gate.sm86_tiled_kind == tiled86::kIQ4XS));
@@ -6932,9 +6932,9 @@ struct GlimmerEngine::Impl {
             const bool reuse_in_q8 = w.q8_1_valid;
             bool gate_forked = false;
             if (allow_tc16(w) && T >= 4 && T <= 64 &&
-                lw.wq.sm86_tiled_kind == tiled86::kQ4K && lw.wgate.sm86_tiled_kind == tiled86::kQ4K &&
-                ((kv_stacked && lw.wkv.sm86_tiled_kind == tiled86::kQ4K) ||
-                 (!kv_stacked && lw.wk.sm86_tiled_kind == tiled86::kQ4K && lw.wv.sm86_tiled_kind == tiled86::kQ4K))) {
+                tiled86::is_k45(lw.wq.sm86_tiled_kind) && lw.wgate.sm86_tiled_kind == lw.wq.sm86_tiled_kind &&
+                ((kv_stacked && lw.wkv.sm86_tiled_kind == lw.wq.sm86_tiled_kind) ||
+                 (!kv_stacked && lw.wk.sm86_tiled_kind == lw.wq.sm86_tiled_kind && lw.wv.sm86_tiled_kind == lw.wq.sm86_tiled_kind))) {
                 const bool time_this = prof_ops_active && ev_op0 && w.dev == 0 && T == prof_op_t_filter;
                 if (time_this) cudaEventRecord(ev_op0.get(), w.stream);
                 if (!w.q8_1_valid) {
@@ -6943,14 +6943,14 @@ struct GlimmerEngine::Impl {
                     w.x_f16_fmt = ActBufFormat::Invalid;
                 }
                 const bool multi_ok = kv_stacked
-                    ? tiled86::launch_q4k_tiled_multi_tc(
-                        lw.wq.d_ptr, w.q, lw.wq.n_out,
+                    ? tiled86::launch_k45_tiled_multi_tc(
+                        lw.wq.sm86_tiled_kind, lw.wq.d_ptr, w.q, lw.wq.n_out,
                         lw.wkv.d_ptr, w.k, lw.wkv.n_out,
                         lw.wgate.d_ptr, w.attn_gate, lw.wgate.n_out,
                         nullptr, nullptr, 0,
                         w.q8_1, lw.wq.n_in, T, w.stream)
-                    : tiled86::launch_q4k_tiled_multi_tc(
-                        lw.wq.d_ptr, w.q, lw.wq.n_out,
+                    : tiled86::launch_k45_tiled_multi_tc(
+                        lw.wq.sm86_tiled_kind, lw.wq.d_ptr, w.q, lw.wq.n_out,
                         lw.wk.d_ptr, w.k, lw.wk.n_out,
                         lw.wv.d_ptr, w.v, lw.wv.n_out,
                         lw.wgate.d_ptr, w.attn_gate, lw.wgate.n_out,
@@ -6976,9 +6976,9 @@ struct GlimmerEngine::Impl {
                     qtype_stats[12].ms += ms; qtype_stats[12].calls += ncalls; qtype_stats[12].bytes += btot;
                 }
             } else if (T >= 1 && T <= 3 &&
-                lw.wq.sm86_tiled_kind == tiled86::kQ4K && lw.wgate.sm86_tiled_kind == tiled86::kQ4K &&
-                ((kv_stacked && lw.wkv.sm86_tiled_kind == tiled86::kQ4K) ||
-                 (!kv_stacked && lw.wk.sm86_tiled_kind == tiled86::kQ4K && lw.wv.sm86_tiled_kind == tiled86::kQ4K))) {
+                tiled86::is_k45(lw.wq.sm86_tiled_kind) && lw.wgate.sm86_tiled_kind == lw.wq.sm86_tiled_kind &&
+                ((kv_stacked && lw.wkv.sm86_tiled_kind == lw.wq.sm86_tiled_kind) ||
+                 (!kv_stacked && lw.wk.sm86_tiled_kind == lw.wq.sm86_tiled_kind && lw.wv.sm86_tiled_kind == lw.wq.sm86_tiled_kind))) {
                 const bool time_this = prof_ops_active && ev_op0 && w.dev == 0 && T == prof_op_t_filter;
                 if (time_this) cudaEventRecord(ev_op0.get(), w.stream);
                 if (!reuse_in_q8) {
@@ -6987,14 +6987,14 @@ struct GlimmerEngine::Impl {
                     w.x_f16_fmt = ActBufFormat::Invalid;
                 }
                 const bool multi_ok = kv_stacked
-                    ? tiled86::launch_q4k_tiled_multi_gemv(
-                        lw.wq.d_ptr, w.q, lw.wq.n_out,
+                    ? tiled86::launch_k45_tiled_multi_gemv(
+                        lw.wq.sm86_tiled_kind, lw.wq.d_ptr, w.q, lw.wq.n_out,
                         lw.wkv.d_ptr, w.k, lw.wkv.n_out,
                         lw.wgate.d_ptr, w.attn_gate, lw.wgate.n_out,
                         nullptr, nullptr, 0,
                         w.q8_1, lw.wq.n_in, T, w.stream)
-                    : tiled86::launch_q4k_tiled_multi_gemv(
-                        lw.wq.d_ptr, w.q, lw.wq.n_out,
+                    : tiled86::launch_k45_tiled_multi_gemv(
+                        lw.wq.sm86_tiled_kind, lw.wq.d_ptr, w.q, lw.wq.n_out,
                         lw.wk.d_ptr, w.k, lw.wk.n_out,
                         lw.wv.d_ptr, w.v, lw.wv.n_out,
                         lw.wgate.d_ptr, w.attn_gate, lw.wgate.n_out,
@@ -7086,7 +7086,7 @@ struct GlimmerEngine::Impl {
             } else if (kv_stacked && allow_tc16(w) && T >= 4 && T <= 64 &&
                        ((r4_tiled_ptr(lw.wq) != nullptr && r4_tiled_ptr(lw.wgate) != nullptr) ||
                         (lw.wq.sm86_tiled_kind == lw.wgate.sm86_tiled_kind &&
-                         (lw.wq.sm86_tiled_kind == tiled86::kQ4K || lw.wq.sm86_tiled_kind == tiled86::kQ3K ||
+                         (tiled86::is_k45(lw.wq.sm86_tiled_kind) || lw.wq.sm86_tiled_kind == tiled86::kQ3K ||
                           lw.wq.sm86_tiled_kind == tiled86::kQ2K || lw.wq.sm86_tiled_kind == tiled86::kIQ4XS ||
                           lw.wq.sm86_tiled_kind == tiled86::kIQ3S)))) {
                 const bool time_this = prof_ops_active && ev_op0 && w.dev == 0 && T == prof_op_t_filter;
@@ -8483,17 +8483,17 @@ struct GlimmerEngine::Impl {
             const bool reuse_in_q8 = w.q8_1_valid;
             const float* kv_buf = w.k;
             if (allow_tc16(w) && B >= 4 && B <= 64 &&
-                lw.wq.sm86_tiled_kind == tiled86::kQ4K && lw.wgate.sm86_tiled_kind == tiled86::kQ4K &&
-                ((kv_stacked && lw.wkv.sm86_tiled_kind == tiled86::kQ4K) ||
-                 (!kv_stacked && lw.wk.sm86_tiled_kind == tiled86::kQ4K && lw.wv.sm86_tiled_kind == tiled86::kQ4K))) {
+                tiled86::is_k45(lw.wq.sm86_tiled_kind) && lw.wgate.sm86_tiled_kind == lw.wq.sm86_tiled_kind &&
+                ((kv_stacked && lw.wkv.sm86_tiled_kind == lw.wq.sm86_tiled_kind) ||
+                 (!kv_stacked && lw.wk.sm86_tiled_kind == lw.wq.sm86_tiled_kind && lw.wv.sm86_tiled_kind == lw.wq.sm86_tiled_kind))) {
                 if (!reuse_in_q8) {
                     glimmer_quantize_q8_1(w.x_norm, w.q8_1, lw.wq.n_in, B, w.stream);
                     w.q8_1_valid = true;
                     w.x_f16_fmt = ActBufFormat::Invalid;
                 }
                 if (kv_stacked) {
-                    if (!tiled86::launch_q4k_tiled_multi_tc(
-                            lw.wq.d_ptr, w.q, lw.wq.n_out,
+                    if (!tiled86::launch_k45_tiled_multi_tc(
+                            lw.wq.sm86_tiled_kind, lw.wq.d_ptr, w.q, lw.wq.n_out,
                             lw.wkv.d_ptr, w.k, lw.wkv.n_out,
                             lw.wgate.d_ptr, w.attn_gate, lw.wgate.n_out,
                             nullptr, nullptr, 0,
@@ -8503,8 +8503,8 @@ struct GlimmerEngine::Impl {
                         project(w, lw.wgate, w.x_norm, w.attn_gate, B, true, is_batched_decode);
                     }
                 } else {
-                    if (!tiled86::launch_q4k_tiled_multi_tc(
-                            lw.wq.d_ptr, w.q, lw.wq.n_out,
+                    if (!tiled86::launch_k45_tiled_multi_tc(
+                            lw.wq.sm86_tiled_kind, lw.wq.d_ptr, w.q, lw.wq.n_out,
                             lw.wk.d_ptr, w.k, lw.wk.n_out,
                             lw.wv.d_ptr, w.v, lw.wv.n_out,
                             lw.wgate.d_ptr, w.attn_gate, lw.wgate.n_out,
@@ -8519,17 +8519,17 @@ struct GlimmerEngine::Impl {
                     kv_buf = w.attn_out;
                 }
             } else if (B >= 1 && B <= 3 &&
-                lw.wq.sm86_tiled_kind == tiled86::kQ4K && lw.wgate.sm86_tiled_kind == tiled86::kQ4K &&
-                ((kv_stacked && lw.wkv.sm86_tiled_kind == tiled86::kQ4K) ||
-                 (!kv_stacked && lw.wk.sm86_tiled_kind == tiled86::kQ4K && lw.wv.sm86_tiled_kind == tiled86::kQ4K))) {
+                tiled86::is_k45(lw.wq.sm86_tiled_kind) && lw.wgate.sm86_tiled_kind == lw.wq.sm86_tiled_kind &&
+                ((kv_stacked && lw.wkv.sm86_tiled_kind == lw.wq.sm86_tiled_kind) ||
+                 (!kv_stacked && lw.wk.sm86_tiled_kind == lw.wq.sm86_tiled_kind && lw.wv.sm86_tiled_kind == lw.wq.sm86_tiled_kind))) {
                 if (!reuse_in_q8) {
                     glimmer_quantize_q8_1(w.x_norm, w.q8_1, lw.wq.n_in, B, w.stream);
                     w.q8_1_valid = true;
                     w.x_f16_fmt = ActBufFormat::Invalid;
                 }
                 if (kv_stacked) {
-                    if (!tiled86::launch_q4k_tiled_multi_gemv(
-                            lw.wq.d_ptr, w.q, lw.wq.n_out,
+                    if (!tiled86::launch_k45_tiled_multi_gemv(
+                            lw.wq.sm86_tiled_kind, lw.wq.d_ptr, w.q, lw.wq.n_out,
                             lw.wkv.d_ptr, w.k, lw.wkv.n_out,
                             lw.wgate.d_ptr, w.attn_gate, lw.wgate.n_out,
                             nullptr, nullptr, 0,
@@ -8539,8 +8539,8 @@ struct GlimmerEngine::Impl {
                         project(w, lw.wgate, w.x_norm, w.attn_gate, B, true, is_batched_decode);
                     }
                 } else {
-                    if (!tiled86::launch_q4k_tiled_multi_gemv(
-                            lw.wq.d_ptr, w.q, lw.wq.n_out,
+                    if (!tiled86::launch_k45_tiled_multi_gemv(
+                            lw.wq.sm86_tiled_kind, lw.wq.d_ptr, w.q, lw.wq.n_out,
                             lw.wk.d_ptr, w.k, lw.wk.n_out,
                             lw.wv.d_ptr, w.v, lw.wv.n_out,
                             lw.wgate.d_ptr, w.attn_gate, lw.wgate.n_out,
