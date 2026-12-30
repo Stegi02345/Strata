@@ -723,6 +723,7 @@ struct Engine {
     bool miss_stc = std::getenv("NCX_MISS_STC") == nullptr || std::atoi(std::getenv("NCX_MISS_STC")) != 0;  // sp-moe: miss copies of the early path go to the copy stream
     // NCX_OPT (bit mask, default all): 2 = the last CPU thread opens the gate, 4 = table changes as kernel arguments, 8 = background copies after the queueing, 16 = victim search per size class,
     // 32 = of two or more missing experts, the first one that is promoted anyway (pinned home) runs on the card
+    // 8388608 = one Ampere launch for w1 + w2 of the routed experts of a decode row (ncx_exp_sm86.cuh)
     // 1048576 = Ampere kernels of the DSA layers, the stream norm before the mixer and the GDP step (ncx_dsa_sm86.cuh)
     // NCX_AB=<mask>: the bits (1 = NCX_AHEAD) that alternate on / off inside one run (measurement only)
     int opt_mask = std::getenv("NCX_OPT") ? std::atoi(std::getenv("NCX_OPT")) : ~256;  // 256 (doorman) was measured slower: off
@@ -731,6 +732,20 @@ struct Engine {
     bool ab_use = true;
     bool front86 = false, tail86 = false;  // NCX_OPT 262144, this layer: ids already posted by the fused front / combine + norm in one launch
     bool kick_test = std::getenv("NCX_KICK_TEST") != nullptr;
+    std::vector<char> exp86_ok;  // per MoE layer: all experts have the same codecs and every address is 8-byte aligned
+    void exp86_next(int slot, int T) {
+        if (T != 1 || !opt(8388608) || !pack.is_gguf) return;
+        if (exp86_ok.empty()) {
+            exp86_ok.assign(h_tab_meta.size() / NEXP, 1);
+            size_t off = (size_t)tier.d_pool;
+            for (size_t o : tier.slot_off) off |= o;
+            for (size_t g = 0; g < exp86_ok.size() * NEXP; ++g) {
+                const ncx::ExpDesc &a = h_tab_meta[g / NEXP * NEXP], &b = h_tab_meta[g];
+                if (a.c1 != b.c1 || a.c2 != b.c2 || ((off | b.w2off) & 7)) exp86_ok[g / NEXP] = 0;
+            }
+        }
+        if (exp86_ok[(size_t)slot]) ncx::set_experts_sm86(h_tab_meta[(size_t)slot * NEXP].c1, h_tab_meta[(size_t)slot * NEXP].c2);
+    }
     void tab_build_layer(int slot) {
         for (int e = 0; e < NEXP; ++e) {
             const size_t g = (size_t)slot * NEXP + e;
@@ -5976,6 +5991,7 @@ void Engine::pool_group(const std::vector<int>& experts, const std::vector<std::
         tp.d[0].base = tier.d_pool + tier.slot_off[(size_t)tier.res[(size_t)(base_g + e)]];
         ncx::launch_tab_patch(d_tab, tp, st);
         ncx::set_expert_rows(T);
+        exp86_next(base_g / NEXP, T);
         ncx::launch_expert_pairs(d_tab, d_topk_ids, d_iota + by_e[(size_t)e][0], 1, TOPK, CLAMP, d_e8p, xs, st);
         return;
     }
@@ -6017,6 +6033,7 @@ void Engine::pool_group(const std::vector<int>& experts, const std::vector<std::
     }
 #endif
     ncx::set_expert_rows(T);
+    exp86_next(base_g / NEXP, T);
     ncx::set_expert_tab_count((int)experts.size());
     ncx::launch_expert_pairs(d_tab, d_topk_ids, d_pairs, npairs, TOPK, CLAMP, d_e8p, xs, st);
     ncx::set_expert_tab_count(0);
@@ -6122,6 +6139,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             }
 #endif
             ncx::set_expert_rows(T);
+            exp86_next(l.moe_slot, T);
             ncx::launch_expert_pairs(d_tab_all + (size_t)l.moe_slot * NEXP, d_topk_ids, nullptr, P, TOPK, CLAMP, d_e8p, xs, st);
         }
         if (phase == 1 && kick_test && opt(128)) (void)cudaStreamQuery(st);  // probe: what does one more submission per layer cost?

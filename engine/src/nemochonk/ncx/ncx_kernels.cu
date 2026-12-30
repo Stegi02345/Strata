@@ -907,7 +907,9 @@ void set_bw_experts(bool on) {
     g_bw_x2 = std::getenv("NCX_BW_X2") ? std::atoi(std::getenv("NCX_BW_X2")) : 1;
 #endif
 }
-void set_expert_rows(int t) { g_cur_T = t; }
+static int g_x86_c1 = 0, g_x86_c2 = 0;  // codecs of the next expert launch for ncx_exp_sm86.cuh, 0 = old kernels; used up by it
+void set_expert_rows(int t) { g_cur_T = t; g_x86_c1 = g_x86_c2 = 0; }
+void set_experts_sm86(int c1, int c2) { g_x86_c1 = c1; g_x86_c2 = c2; }
 void set_expert_shapes(int w1r, int w2p, int int8) { g_w1r = w1r; g_w2p = w2p; g_expert_int8 = int8; }
 void launch_expert_prep(const __nv_bfloat16* z, int T, ExpertScratch& sc, cudaStream_t st) {
     sc.z = z;  // the latent transform now happens inside the w1 kernel (no separate launch)
@@ -1472,6 +1474,19 @@ void launch_slice_out_h_f32(const __half* c, int M, int nn, int N, int n0, float
 #include "ncx_gin_sm86.cuh"  // Ampere: GDP input projection for raw IQ weights (decode + prefill)
 #include "ncx_gemv_sm86.cuh"  // Ampere: LM head + shared expert for raw IQ weights (decode, one row)
 #include "ncx_dense_sm86.cuh"  // Ampere: dense FFN (Q8_0) and GDP output projection (decode, one row)
+#include "ncx_exp_sm86.cuh"  // Ampere: routed experts, w1 + w2 in one launch (decode, one row)
+#if defined(STRATA_USE_HIP)
+namespace iqexp { bool launch_single_sm86(const ExpDesc*, const int*, const int*, int, int, float, ExpertScratch&, int, cudaStream_t) { return false; } }
+#else
+bool launch_gate_expert_sm86(int c1, int c2, int K10, float cs, const ExpertScratch& sc, const void* gate, uint32_t gseq, long long limit, void* late, const void* hd, cudaStream_t st) {
+    return exp86::launch_gate(c1, c2, K10, cs, sc.z, sc.aq, sc.y, gate, gseq, limit, late, hd, st);
+}
+namespace iqexp {
+bool launch_single_sm86(const ExpDesc* tab, const int* d_ids, const int* d_pairs, int np, int K10, float clamp_scale, ExpertScratch& sc, int dev, cudaStream_t st) {
+    return exp86::launch(tab, d_ids, d_pairs, np, K10, clamp_scale, sc.z, sc.aq, sc.y, dev, st);
+}
+}  // namespace iqexp
+#endif
 #include "ncx_pp_trunk_dp4a.cuh"
 #include "ncx_qsub_trunk.cuh"
 #include "ncx_hip_trunk.cuh"

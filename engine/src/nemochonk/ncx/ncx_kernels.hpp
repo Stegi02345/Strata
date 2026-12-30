@@ -40,6 +40,9 @@ void set_grouped_dp4a(int mode);
 void set_grouped_i8(int mode);  // sp-pp: 0 TF32 grouped experts, 1 / 2 INT8 mma grouped experts (ncx_expert_grouped_i8.inc)
 void set_grouped_f16(bool on);  // sp-pp-old: FP16 wmma grouped experts (sm_70 / sm_75)
 void set_bw_experts(bool on);  // sp-pp-bw: sm_120 block-scaled MXFP4 MMA experts for the grouped prefill path (no-op elsewhere)
+// holds the stream until *gate == gseq, then runs the expert described at hd (ExpDesc, pair index; base 0 = none)
+bool launch_gate_expert_sm86(int c1, int c2, int K10, float cs, const ExpertScratch& sc, const void* gate, uint32_t gseq, long long limit, void* late, const void* hd, cudaStream_t st);
+void set_experts_sm86(int c1, int c2);  // after set_expert_rows, one decode row on the Ampere class: codecs of ALL experts in the table of the next launch_expert_pairs
 void set_expert_rows(int t);  // rows of the forward call about to launch experts (grouped TF32 path: only chunks of >= 32 rows)
 void launch_expert_prep(const __nv_bfloat16* z, int T, ExpertScratch& sc, cudaStream_t st);
 void launch_expert_pairs(const ExpDesc* tab, const int* d_ids, const int* d_pairs, int np, int K10, float clamp_scale,

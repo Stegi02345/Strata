@@ -1202,6 +1202,8 @@ inline void launch_iq_dp4a_grouped(
     if (g_probe) g_probe("x_w2");
 }
 
+bool launch_single_sm86(const ExpDesc* tab, const int* d_ids, const int* d_pairs, int np, int K10, float clamp_scale, ExpertScratch& sc, int dev, cudaStream_t st);  // ncx_exp_sm86.cuh
+
 // Unified launcher for all GSQ-RCO IQ* / R4 MoE expert calls
 inline void launch_iq_experts(
     const ExpDesc* tab, const int* d_ids, const int* d_pairs, int np, int K10, float clamp_scale,
@@ -1244,6 +1246,10 @@ inline void launch_iq_experts(
     }
 
     // 3. Single-token decode (T = 1) or fallback
+    if (g_cur_T == 1 && g_expert_mode == 0 && launch_single_sm86(tab, d_ids, d_pairs, np, K10, clamp_scale, sc, dev, st)) {
+        if (g_probe) { g_probe("x_w1"); g_probe("x_w2"); }  // one launch: all of its time counts as x_w1
+        return;
+    }
     if (g_expert_mode != 2) {
         k_iq_w1_single<<<dim3(4096 / 64, np), 256, 0, st>>>(tab, d_ids, d_pairs, sc.z, K10, clamp_scale, sc.aq);
     }
