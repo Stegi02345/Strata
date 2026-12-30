@@ -762,6 +762,7 @@ struct Engine {
         tab_dirty[(size_t)slot] = 0;
     }
     int* d_pairs = nullptr;         // pair list scratch
+    int* d_iota = nullptr;          // 0 .. TOPK-1: one-pair lists of pool_group (T == 1) without a copy command
     // ---- sp-pp-pool: prefill with a borrowed big chunk ----
     // A pool-mode card keeps its row scratch (activations, expert intermediates) sized for the decode-time chunk (Tmax). A prompt prefill runs in chunks of pp_max rows instead: the row scratch
     // for that chunk is carved from the tail of the hot expert slots (the coldest ones, evicted for the duration of the prefill), so every expert streamed over PCIe serves pp_max rows,
@@ -2142,6 +2143,20 @@ struct Engine {
         ab_last = t; ab_b0 = ab_bat; ab_e0 = (long)tier.cpu_expert_calls; ab_f0 = (long)(tier.fetch_bytes >> 10);
     }
     long ab_bat = 0, ab_b0 = 0, ab_e0 = 0, ab_f0 = 0;
+    std::vector<std::pair<int, int>> promo_q;  // (expert, slot): chosen, table updated, copy not yet issued
+    int promo_q_slot = -1;
+    bool promo_defer = false;
+    std::vector<int> promo_ranked;  // state of enqueue_async_promos, kept so that a scan stopped by `take` goes on where it was
+    size_t promo_i = 0;
+    int promo_adm = 0;
+    bool promo_resume = false;
+    void promo_flush() {
+        if (promo_q.empty()) return;
+        for (const auto& q : promo_q) fetch_expert(q.first, q.second, stc);
+        promo_q.clear();
+        CK(cudaEventRecord(ev_promo[(size_t)promo_q_slot], stc));
+        promo_pending[(size_t)promo_q_slot] = 1;
+    }
     std::vector<std::vector<int>> cls_slots;  // hot slots by capacity, ascending slot index
     std::vector<uint32_t> cls_cap;
     size_t cls_n = 0;
@@ -2181,7 +2196,7 @@ struct Engine {
     void pool_group(const std::vector<int>& experts, const std::vector<std::vector<int>>& by_e, int base_g, int T);
     int pick_victim(const std::vector<char>& protect, bool hot_region, uint32_t need);
     int pick_victim_heat(const std::vector<char>& protect, uint32_t need);
-    void enqueue_async_promos(Layer& l, const std::vector<int>& candidates, std::vector<char>& protect);
+    int enqueue_async_promos(Layer& l, const std::vector<int>& candidates, std::vector<char>& protect, bool take = false);  // take: stop at the first promoted expert with a pinned home and return it (the caller copies it), else -1
     void forward(const int* ids, int T);
     void run_gdp(Layer& l, int T, bool skip_wo = false);  // skip_wo: stop before the output projection (the caller fuses it with the residual write)
     void run_dsa(Dsa& d, int p0, int T, bool skip_wo = false);
@@ -4214,6 +4229,14 @@ void Engine::setup_experts() {
     slot_promo_gen.assign((size_t)tier.nslots, 0);
     if (early_on && !peer) {
         d_tab_all = dalloc<ncx::ExpDesc>(total_experts);
+#if !defined(STRATA_USE_HIP)
+        if (!d_iota) {
+            int io[TOPK];
+            for (int i = 0; i < TOPK; ++i) io[i] = i;
+            CK(cudaMalloc(&d_iota, sizeof(io)));
+            CK(cudaMemcpy(d_iota, io, sizeof(io), cudaMemcpyHostToDevice));
+        }
+#endif
         h_tab_all.assign(total_experts, ncx::ExpDesc{nullptr, 0, 0, 0, 0});
         for (size_t sl = 0; sl < n_moe_layers; ++sl) tab_build_layer((int)sl);
         CK(cudaMemcpy(d_tab_all, h_tab_all.data(), total_experts * sizeof(ncx::ExpDesc), cudaMemcpyHostToDevice));
@@ -5801,20 +5824,25 @@ int Engine::pick_victim_heat(const std::vector<char>& protect, uint32_t need) {
 
 // Async background VRAM promotion on stc (zero current-token stall): promotes CPU-computed misses whose
 // decayed heat-density beats the coldest unprotected VRAM hot slot by admit_margin.
-void Engine::enqueue_async_promos(Layer& l, const std::vector<int>& candidates, std::vector<char>& protect) {
-    if (!async_promo || promo_budget <= 0 || candidates.empty() || tier.nhot_active <= 0 || !stc) return;
+int Engine::enqueue_async_promos(Layer& l, const std::vector<int>& candidates, std::vector<char>& protect, bool take) {
+    if (!async_promo || promo_budget <= 0 || candidates.empty() || tier.nhot_active <= 0 || !stc) return -1;
     const int base_g = l.moe_slot * NEXP;
-    std::vector<int> ranked = candidates;
+    std::vector<int>& ranked = promo_ranked;
+    if (!promo_resume) {
+    promo_i = 0; promo_adm = 0;
+    ranked = candidates;
     std::sort(ranked.begin(), ranked.end(), [&](int a, int b) {
         const int ga = base_g + a, gb = base_g + b;
         const double da = (double)tier.heat[(size_t)ga] / (double)std::max<uint32_t>(1u, pack.experts[(size_t)ga].bytes);
         const double db = (double)tier.heat[(size_t)gb] / (double)std::max<uint32_t>(1u, pack.experts[(size_t)gb].bytes);
         return da > db;
     });
-    int admitted = 0;
+    }
+    promo_resume = take;
     bool did_promo = false;
-    for (int e : ranked) {
-        if (admitted >= promo_budget) break;
+    while (promo_i < ranked.size()) {
+        if (promo_adm >= promo_budget) break;
+        const int e = ranked[promo_i++];
         const int g = base_g + e;
         if (tier.res[(size_t)g] >= 0) continue;
         if (tier.heat[(size_t)g] < 1.5f && tier.miss_heat[(size_t)g] < 2) continue;
@@ -5833,24 +5861,41 @@ void Engine::enqueue_async_promos(Layer& l, const std::vector<int>& candidates, 
             tier.res[(size_t)gv] = -1;
             tab_dirty[(size_t)(gv / NEXP)] = 1;
         }
-        fetch_expert(g, s, stc);
+        const bool taken = take && source_home(g) == HOME_PINNED;
+        if (taken) {}  // copied by the caller, ahead of everything in promo_q
+        else if (promo_defer || take) { promo_q.emplace_back(g, s); promo_q_slot = l.moe_slot; }
+        else fetch_expert(g, s, stc);
         tier.res[(size_t)g] = s;
         tier.slot_g[(size_t)s] = g;
         tier.last[(size_t)s] = tier.clock++;
         vlru.touch(s, g);
         tier.miss_heat[(size_t)g] = 0;
         tab_dirty[(size_t)l.moe_slot] = 1;
-        ++admitted;
+        ++promo_adm;
+        if (taken) return e;
         did_promo = true;
     }
-    if (did_promo) {
+    if (take) return -1;
+    if (did_promo && !promo_defer) {
         CK(cudaEventRecord(ev_promo[(size_t)l.moe_slot], stc));
         promo_pending[(size_t)l.moe_slot] = 1;
     }
+    if (!promo_defer) promo_flush();  // left by a `take` scan
+    return -1;
 }
 
 // MoE routed branch in POOL mode: needs the router ids on the host
 void Engine::pool_group(const std::vector<int>& experts, const std::vector<std::vector<int>>& by_e, int base_g, int T) {
+    if (opt(32) && d_iota && T == 1 && experts.size() == 1 && by_e[(size_t)experts[0]].size() == 1) {  // one pair: no copy command that could queue behind a promotion on the copy engine
+        const int e = experts[0];
+        ncx::TabPatch tp; tp.n = 1; tp.idx[0] = e;
+        tp.d[0] = h_tab_meta[(size_t)(base_g + e)];
+        tp.d[0].base = tier.d_pool + tier.slot_off[(size_t)tier.res[(size_t)(base_g + e)]];
+        ncx::launch_tab_patch(d_tab, tp, st);
+        ncx::set_expert_rows(T);
+        ncx::launch_expert_pairs(d_tab, d_topk_ids, d_iota + by_e[(size_t)e][0], 1, TOPK, CLAMP, d_e8p, xs, st);
+        return;
+    }
     // sp-moe: a decode step (T <= 8) stages the table and the pair list in PINNED ring buffers: cudaMemcpyAsync from pageable memory is staged by the driver and
     // blocks the host for ~10-20 us each (2 per layer, 28 layers), while the GPU idles behind it. The ring is safe because the host waits for the router ids of every layer
     // (all earlier copies have run by then) and a layer makes at most 3 calls. Prefill groups keep the pageable path (several groups per layer, no wait between them).
@@ -5921,6 +5966,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
                 ncx::launch_expert_combine(xs.y, d_topk_wts, T, TOPK, d_zroute, st);
                 (void)cudaStreamQuery(st);  // Windows: hand the queued work to the card
             }
+            promo_flush();
             cpool->wait();
             if (gate) {
                 std::atomic_thread_fence(std::memory_order_release);
@@ -6198,6 +6244,42 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     }
     static const bool probe_nocpu = std::getenv("NCX_PROBE_NOCPU") != nullptr;  // timing probe only (wrong tokens): missing experts cost nothing = the upper bound
     if (probe_nocpu && decode_like) cpu_list.clear();
+    // Two or more experts missing: the first one that is promoted anyway leaves the CPU batch and runs on the card in phase 2. Same scan, slots and order as the promotions below, only split in two.
+    std::vector<char> protect;
+    auto protect_init = [&]() {
+        protect.assign((size_t)tier.nslots, 0);
+        for (int e : resident) protect[(size_t)tier.res[(size_t)(base_g + e)]] = 1;
+        if (sm120_overlap_on) {
+            for (int ps = 0; ps < tier.nhot_active; ++ps) {
+                const int pg = tier.slot_g[(size_t)ps];
+                if (pg >= 0 && ncx::sm120::overlap_supports_layer(pg / NEXP)) protect[(size_t)ps] = 1;
+            }
+        }
+    };
+    int took = -1;
+    promo_resume = false;
+    const bool multi = phase == 3 && T == 1 && use_cpu && async_promo && missing.empty() && cpu_list.size() >= 2;
+    if (multi && opt(32)) {
+        bool any = false;
+        for (int e : cpu_list) {
+            const size_t g = (size_t)(base_g + e);
+            if (source_home((int)g) == HOME_PINNED && (tier.heat[g] >= 1.5f || tier.miss_heat[g] >= 2)) { any = true; break; }
+        }
+        if (any) {
+            protect_init();
+            took = enqueue_async_promos(l, cpu_list, protect, true);
+            if (took >= 0) cpu_list.erase(std::find(cpu_list.begin(), cpu_list.end(), took));
+        }
+    }
+    static const bool ht_took = std::getenv("NCX_HT") != nullptr;
+    if (ht_took && phase == 3 && T == 1) {
+        static long n_tok = 0, n_multi = 0, n_took = 0;
+        n_multi += multi; n_took += took >= 0;
+        if (l.moe_slot == 0 && ++n_tok % 1000 == 0) {
+            std::fprintf(stderr, "[ht-promo] last 1000 tokens: %ld layers with 2+ missing experts, %ld of them ran a promoted one on the card\n", n_multi, n_took);
+            n_multi = n_took = 0;
+        }
+    }
     if (!cpu_list.empty()) {
         for (int i = 0; i < T * LAT; ++i) h_zf[(size_t)i] = bf2f_host(h_lat[(size_t)i]);
         for (int e : cpu_list) {
@@ -6239,19 +6321,19 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         cpool->set_opt(opt(65536), opt(131072));  // NCX_OPT 65536 = W2 of a single expert in two halves, 131072 = IQ2 signs without table
         cpool->submit(cjobs.data(), (int)cjobs.size(), cpu_gate ? (volatile uint32_t*)(fs_host + 16) : nullptr, fs_gate_seq + 1);
     }
+    if (took >= 0) {  // after the submit: the CPU starts first, the copy is the first of this layer on stc
+        const int g = base_g + took;
+        fetch_expert(g, tier.res[(size_t)g], stc);
+        CK(cudaEventRecord(ev_copy, stc));
+        (void)cudaStreamQuery(stc);  // Windows: hand the copy to the card now
+        ++tier.misses;
+    }
     if (phase == 3 && decode_like) {
         kcopy = kcopy_opt && !cpool;
         const cudaStream_t sf = kcopy ? st : stc;
         // decode with copy overlap: missed experts on GPU are admitted into the hot region (or scratch if cold) and copied on stc (or st with NCX_KCOPY=1)
         // while CPU-computed misses run in parallel and hot CPU misses promote asynchronously in the background on stc.
-        std::vector<char> protect((size_t)tier.nslots, 0);
-        for (int e : resident) protect[(size_t)tier.res[(size_t)(base_g + e)]] = 1;
-        if (sm120_overlap_on) {
-            for (int ps = 0; ps < tier.nhot_active; ++ps) {
-                const int pg = tier.slot_g[(size_t)ps];
-                if (pg >= 0 && ncx::sm120::overlap_supports_layer(pg / NEXP)) protect[(size_t)ps] = 1;
-            }
-        }
+        if (protect.empty()) protect_init();  // else: already holds the slots of the split scan above
         pp.grp.clear();
         pp.tmp_scratch.clear();
         for (size_t mi = 0; mi < missing.size(); ) {
@@ -6326,9 +6408,12 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             ++mi;
         }
         if (!pp.grp.empty() && !kcopy) CK(cudaEventRecord(ev_copy, sf));
+        if (took >= 0) pp.grp.push_back(took);  // ev_copy is already recorded behind its copy (missing is empty here)
         kcopy = false;
         // Enqueue async background promotions for hot CPU-computed misses AFTER ev_copy so they never stall phase 2!
+        promo_defer = opt(8) && !cjobs.empty();
         if (async_promo && !cpu_list.empty()) enqueue_async_promos(l, cpu_list, protect);
+        promo_defer = false;
         if (tl_base >= 0) { tl_host(l.moe_slot, 3); tl_at(l.moe_slot)->slot = l.moe_slot; tl_at(l.moe_slot)->miss = (int)cjobs.size(); }
         pp.base_g = base_g;
         pp.active = true;
