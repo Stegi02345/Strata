@@ -2256,6 +2256,95 @@ struct Engine {
     size_t promo_i = 0;
     int promo_adm = 0;
     bool promo_resume = false;
+    // NCX_LEND=<scratch slots kept> (0 = off): while single tokens are decoded, the scratch slots only a prefill needs serve as extra hot slots.
+    // They are inserted behind the last active hot slot with the pool's own mix of sizes and leave again before anything that sizes or uses the scratch region.
+    int lend_keep = std::getenv("NCX_LEND") ? std::atoi(std::getenv("NCX_LEND")) : 0;
+    int lent_n = 0, lent_sc = 0, lent_at = 0, lend_wait = 0;
+    std::vector<int> lent_g;       // contents to restore after a short return (KV growth)
+    void lend_sync() {
+        promo_flush();
+        CK(cudaStreamSynchronize(st));
+        if (stc) CK(cudaStreamSynchronize(stc));
+        std::fill(promo_pending.begin(), promo_pending.end(), 0);
+    }
+    void lend_flush() {
+        vlru.rebuild(tier.nhot_active, tier.slot_cap, tier.slot_g, tier.last);
+        cls_n = 0;
+        for (size_t sl = 0; sl < tab_dirty.size(); ++sl) if (tab_dirty[sl]) tab_flush((int)sl);
+        CK(cudaStreamSynchronize(st));
+    }
+    void lend_on(bool restore) {
+        if (lent_n || lend_keep < 2 || peer || tier.full || pp_on || tier.nhot_active < 64 || tier.nscratch <= lend_keep + 8) return;
+        lend_sync();
+        const int A = tier.nhot_active, SC = tier.nscratch - lend_keep;
+        const size_t base = tier.slot_off[(size_t)tier.nhot + (size_t)lend_keep], end = base + (size_t)SC * tier.slot_bytes;
+        std::vector<size_t> off; std::vector<uint32_t> cap;
+        size_t o = base;
+        for (int i = 0; ; ++i) {
+            const uint32_t c = tier.slot_cap[(size_t)((uint64_t)i * 2654435761ull % (uint64_t)A)];
+            if (o + c > end) break;
+            off.push_back(o); cap.push_back(c); o += c;
+        }
+        lent_n = (int)off.size(); lent_sc = SC; lent_at = A;
+        for (int i = 0; i < SC; ++i) { tier.slot_off.pop_back(); tier.slot_cap.pop_back(); tier.slot_g.pop_back(); tier.last.pop_back(); slot_promo_gen.pop_back(); }
+        tier.slot_off.insert(tier.slot_off.begin() + A, off.begin(), off.end());
+        tier.slot_cap.insert(tier.slot_cap.begin() + A, cap.begin(), cap.end());
+        tier.slot_g.insert(tier.slot_g.begin() + A, (size_t)lent_n, -1);
+        tier.last.insert(tier.last.begin() + A, (size_t)lent_n, 0);
+        slot_promo_gen.insert(slot_promo_gen.begin() + A, (size_t)lent_n, 0);
+        tier.nhot += lent_n; tier.nhot_active += lent_n; tier.nscratch -= SC; tier.nslots += lent_n - SC;
+        if (restore && (int)lent_g.size() == lent_n && lent_g_base == base) {
+            for (int i = 0; i < lent_n; ++i) {
+                const int g = lent_g[(size_t)i];
+                if (g < 0 || tier.res[(size_t)g] >= 0 || pack.experts[(size_t)g].bytes > cap[(size_t)i] || lent_cap[(size_t)i] != cap[(size_t)i]) continue;
+                tier.res[(size_t)g] = A + i; tier.slot_g[(size_t)(A + i)] = g; tier.last[(size_t)(A + i)] = tier.clock++;
+                tab_dirty[(size_t)(g / NEXP)] = 1;
+            }
+        }
+        if (!restore) {  // seed the new slots with the warmest absent experts of the same size that have a copy in pinned RAM
+            std::vector<std::pair<float, int>> w;
+            for (size_t g = 0; g < tier.res.size(); ++g) if (tier.res[g] < 0 && tier.pin_off[g] >= 0) w.emplace_back(tier.heat[g] * (0.25f + pack.experts[g].p_hit), (int)g);
+            const size_t k = std::min<size_t>(w.size(), 2000);
+            std::partial_sort(w.begin(), w.begin() + (long long)k, w.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+            for (size_t j = 0; j < k; ++j) {
+                const int g = w[j].second;
+                for (int i = 0; i < lent_n; ++i) {
+                    const int s = A + i;
+                    if (tier.slot_g[(size_t)s] >= 0 || tier.slot_cap[(size_t)s] != pack.experts[(size_t)g].bytes) continue;
+                    fetch_expert(g, s, stc);
+                    tier.res[(size_t)g] = s; tier.slot_g[(size_t)s] = g; tier.last[(size_t)s] = tier.clock++;
+                    tab_dirty[(size_t)(g / NEXP)] = 1;
+                    break;
+                }
+            }
+            CK(cudaEventRecord(ev_copy, stc));
+            CK(cudaStreamWaitEvent(st, ev_copy, 0));
+        }
+        lent_g_base = base; lent_cap = cap;
+        lend_flush();
+        static bool said = false;
+        if (!said) { said = true; std::fprintf(stderr, "[ncx] lent %d prefill scratch slots to the pool while decoding: +%d hot slots (NCX_LEND)\n", SC, lent_n); }
+    }
+    size_t lent_g_base = 0;
+    std::vector<uint32_t> lent_cap;
+    void lend_off() {
+        if (!lent_n) return;
+        lend_sync();
+        const int A = lent_at;
+        lent_g.assign(tier.slot_g.begin() + A, tier.slot_g.begin() + A + lent_n);
+        for (int g : lent_g) if (g >= 0) { tier.res[(size_t)g] = -1; tab_dirty[(size_t)(g / NEXP)] = 1; }
+        auto cut = [&](auto& v) { v.erase(v.begin() + A, v.begin() + A + lent_n); };
+        cut(tier.slot_off); cut(tier.slot_cap); cut(tier.slot_g); cut(tier.last); cut(slot_promo_gen);
+        tier.nhot -= lent_n; tier.nhot_active -= lent_n;
+        const size_t sc0 = tier.slot_off[(size_t)tier.nhot];
+        for (int i = 0; i < lent_sc; ++i) {
+            tier.slot_off.push_back(sc0 + (size_t)(lend_keep + i) * tier.slot_bytes); tier.slot_cap.push_back((uint32_t)tier.slot_bytes);
+            tier.slot_g.push_back(-1); tier.last.push_back(0); slot_promo_gen.push_back(0);
+        }
+        tier.nscratch += lent_sc; tier.nslots += lent_sc - lent_n;
+        lent_n = 0; lend_wait = 0;
+        lend_flush();
+    }
     void promo_flush() {
         if (promo_q.empty()) return;
         for (const auto& q : promo_q) fetch_expert(q.first, q.second, stc);
@@ -4498,6 +4587,7 @@ void Engine::setup_experts() {
 }
 
 void Engine::shrink_hot_pool_for_kv(size_t want_free) {
+    lend_off();
     if (!pool_elastic || tier.nhot_active <= 0) return;
     CK(cudaStreamSynchronize(st));
     if (st2) CK(cudaStreamSynchronize(st2));
@@ -4550,6 +4640,7 @@ void Engine::shrink_hot_pool_for_kv(size_t want_free) {
 }
 
 void Engine::restore_hot_pool_after_kv() {
+    lend_off();
     if (!pool_elastic || tier.nhot_active >= tier.nhot) return;
     const size_t mapped = pool_arena.grow_to(pool_arena.reserved_bytes());
     int nh = tier.nhot_active;
@@ -4568,6 +4659,8 @@ bool Engine::ensure_kv_for(int tokens) {
     const size_t eff_tokens = (size_t)std::min(max_ctx, tokens + 256);
     const size_t need_kv = kv_arena.bytes_needed(eff_tokens);
     if (need_kv > 0) {
+        struct Relend { Engine& e; bool on; ~Relend() { if (on) e.lend_on(true); } } relend{*this, lent_n > 0};
+        lend_off();
 #if defined(STRATA_USE_HIP)
         const size_t margin = 256ull << 20;  // AMDKFD VMM page-table + BO headroom
 #else
@@ -4687,6 +4780,7 @@ bool Engine::ensure_kv_for(int tokens) {
 // from the coldest hot expert slots. Returns the per-chunk size C (Tmax when borrow is not possible / not useful).
 int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
     if (pp_on) return pp_T;
+    lend_off();
     tmax = ncx::clamp_prefill_tmax(tmax, Tmax);
     if (kv_elastic && pos + n_tokens <= max_ctx) {
         if (!ensure_kv_for(pos + n_tokens)) { std::fprintf(stderr, "elastic KV: out of memory growing to %d tokens\n", pos + n_tokens); std::exit(5); }
@@ -5162,6 +5256,7 @@ void Engine::refill_begin_decode() {
     double s = 0;
     for (int e = 0; e < NEXP; ++e) s += rh[(size_t)e];
     if (s < 64.0 * TOPK) return;  // keeps collecting: a few prompt rows say little, and a tail of <= 8 rows is no decode start
+    lend_off();
     CK(cudaStreamSynchronize(st));
     CK(cudaStreamSynchronize(stc));
     std::fill(promo_pending.begin(), promo_pending.end(), 0);
@@ -6794,6 +6889,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
 }
 
 void Engine::reset() {
+    lend_off();
     if (pp_on) pp_end();
     pos = 0;
     if (stc) CK(cudaStreamSynchronize(stc));
@@ -7297,6 +7393,7 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
 }
 
 void Engine::forward(const int* ids, int T) {
+    if (T > 8) lend_off();
     if (T <= 8 && !pp_on && !rh.empty()) refill_begin_decode();
     if (pp_on && T <= 8) pp_end();  // decode steps / verify windows run on the captured graphs of the small scratch
     if (T <= 8 && (d_tmp_kv_k || d_tmp_kv_ik)) {
@@ -7312,6 +7409,7 @@ void Engine::forward(const int* ids, int T) {
     if (kv_elastic) {
         if (!ensure_kv_for(pos + T)) { std::fprintf(stderr, "elastic KV: out of memory growing to %d tokens\n", pos + T); std::exit(5); }
     }
+    if (lend_keep && !lent_n && T == 1 && !pp_on && ++lend_wait >= 4) lend_on(false);
     if (kv_stream_on) ensure_kv_host_for(pos + T);
     pmark("start");
     kv_ensure(pos + T);
