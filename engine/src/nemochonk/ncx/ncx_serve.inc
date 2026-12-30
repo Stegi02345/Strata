@@ -359,6 +359,7 @@ static bool ncx_park_restore(Engine& e, const NcxParkedConv& p, const NcxCkpt& c
 static int ncx_sample(const std::vector<float>& lg, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
     const int NC = 512;
     auto safe_lg = [&](int id) -> float {
+        if (ncx_forbidden_special(id)) return -1e30f;
         const float v = lg[(size_t)id];
         return std::isfinite(v) ? v : -1e30f;
     };
@@ -385,6 +386,12 @@ static int ncx_sample(const std::vector<float>& lg, float temp, float top_p, flo
 }
 
 static int ncx_sample_cands(ncx::LogitCand* cands, int cnt, float temp, float top_p, float min_p, int top_k, std::mt19937_64& rng) {
+    {  // drop the placeholders before any sampling math
+        int w = 0;
+        for (int r = 0; r < cnt; ++r) if (!ncx_forbidden_special(cands[r].id)) cands[w++] = cands[r];
+        cnt = w;
+        if (cnt == 0) return -1;  // only placeholders survived: the caller samples the whole row
+    }
     const int NC = 512;
     const int n_sort = std::min(cnt, (top_k > 0 ? std::min(NC, top_k) : NC));
     if (cnt > n_sort) {
@@ -476,11 +483,12 @@ static int ncx_sample_gpu_ptr(Engine& e, const float* d_row_logits, std::vector<
             static bool said = false;
             if (!said) { said = true; std::fprintf(stderr, "[ncx] sampler: candidates posted to host memory (NCX_OPT 268435456)\n"); }
             const int pc = *(const int*)(p_h + 64);
-            if (pc > 0 && pc <= 256) return ncx_sample_cands((ncx::LogitCand*)(p_h + 128), pc, temp, top_p, min_p, top_k, rng);
+            if (pc > 0 && pc <= 256) { const int id = ncx_sample_cands((ncx::LogitCand*)(p_h + 128), pc, temp, top_p, min_p, top_k, rng); if (id >= 0) return id; }
             if (pc > 256 && pc <= MAX_CAND) {
                 CK(cudaMemcpyAsync(h_cands, d_cands, (size_t)pc * sizeof(ncx::LogitCand), cudaMemcpyDeviceToHost, e.st));
                 CK(cudaStreamSynchronize(e.st));
-                return ncx_sample_cands(h_cands, pc, temp, top_p, min_p, top_k, rng);
+                const int id = ncx_sample_cands(h_cands, pc, temp, top_p, min_p, top_k, rng);
+                if (id >= 0) return id;
             }
             CK(cudaMemcpy(row.data(), d_row_logits, (size_t)VOCAB * 4, cudaMemcpyDeviceToHost));
             return ncx_sample(row, temp, top_p, min_p, top_k, rng);
@@ -490,11 +498,14 @@ static int ncx_sample_gpu_ptr(Engine& e, const float* d_row_logits, std::vector<
         if (first) CK(cudaMemcpyAsync(h_cands, d_cands, (size_t)first * sizeof(ncx::LogitCand), cudaMemcpyDeviceToHost, e.st));
         CK(cudaStreamSynchronize(e.st));
         const int cnt = (int)*h_cnt;
-        if (cnt > 0 && cnt <= first) return ncx_sample_cands(h_cands, cnt, temp, top_p, min_p, top_k, rng);
-        if (cnt > 0 && cnt <= MAX_CAND) {
+        if (cnt > 0 && cnt <= first) {
+            const int id = ncx_sample_cands(h_cands, cnt, temp, top_p, min_p, top_k, rng);
+            if (id >= 0) return id;
+        } else if (cnt > 0 && cnt <= MAX_CAND) {
             CK(cudaMemcpyAsync(h_cands, d_cands, (size_t)cnt * sizeof(ncx::LogitCand), cudaMemcpyDeviceToHost, e.st));
             CK(cudaStreamSynchronize(e.st));
-            return ncx_sample_cands(h_cands, cnt, temp, top_p, min_p, top_k, rng);
+            const int id = ncx_sample_cands(h_cands, cnt, temp, top_p, min_p, top_k, rng);
+            if (id >= 0) return id;
         }
     }
     CK(cudaMemcpy(row.data(), d_row_logits, (size_t)VOCAB * 4, cudaMemcpyDeviceToHost));
@@ -560,7 +571,8 @@ struct NcxBatchSampler {
             const int cnt = (int)h_cnt[r];
             h_cnt[r] = -1;  // consume once; never allow stale reuse across cycles
             if (cnt > 0 && cnt <= FAST_CAND) {
-                return ncx_sample_cands(h_cands + (size_t)r * FAST_CAND, cnt, temp, top_p, min_p, top_k, rng);
+                const int id = ncx_sample_cands(h_cands + (size_t)r * FAST_CAND, cnt, temp, top_p, min_p, top_k, rng);
+                if (id >= 0) return id;
             }
         }
         return ncx_sample_gpu_ptr(e, e.d_logits + (size_t)r * VOCAB, row, temp, top_p, min_p, top_k, rng);
@@ -1266,7 +1278,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         // ---- decode ----
         if (!std::isfinite(temp) || temp < 0.f) temp = 0.f;
         auto pick = [&]() -> int {
-            if (temp <= 0.f) return e.argmax_row0();
+            if (temp <= 0.f) return ncx_allowed_argmax(e, 0, e.argmax_row0());
             return ncx_sample_gpu(e, row, temp, top_p, min_p, top_k, rng);
         };
         int next = pick();

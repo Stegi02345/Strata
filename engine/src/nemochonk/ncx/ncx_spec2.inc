@@ -16,6 +16,23 @@
 
 // Milestone 4: compact verify-input buffers + single-launch 2D-grid gdp_commit descriptors (zero ssm_hist, saves ~142-217 MiB VRAM!)
 static int g_serve_spec = 0;  // `ncx serve`: speculative decode of greedy requests (--spec 0|1, default auto)
+// PR 12029: ids < 1000 are control tokens; only the named ones of tokenizer-serve/vocab.json are legitimate output, the unnamed <SPECIAL_n> are never picked.
+static bool ncx_forbidden_special(int id) {
+    // NCX_SPECIAL_BAN: 0 = off, 1 = on (default), larger = test value: every id below it counts as forbidden
+    static const int ban = std::getenv("NCX_SPECIAL_BAN") ? std::atoi(std::getenv("NCX_SPECIAL_BAN")) : 1;
+    if (ban <= 0 || id < 0 || id >= std::max(1000, ban)) return false;
+    return !(id <= 19 || id == 24 || id == 25 || (id >= 32 && id <= 37));
+}
+// greedy pick r of logits row `row_idx`; rare: the best id is a placeholder, then the best allowed one of the whole row
+static int ncx_allowed_argmax(Engine& e, int row_idx, int r) {
+    if (!ncx_forbidden_special(r)) return r;
+    std::vector<float> row((size_t)VOCAB);
+    CK(cudaMemcpy(row.data(), e.d_logits + (size_t)row_idx * VOCAB, (size_t)VOCAB * 4, cudaMemcpyDeviceToHost));
+    int best = r; float bv = -1e30f;
+    for (int i = 0; i < VOCAB; ++i) if (!ncx_forbidden_special(i) && row[(size_t)i] > bv) { bv = row[(size_t)i]; best = i; }
+    return best;
+}
+
 static void gdp_hist_setup(Engine& e) {
     Engine::Mtp& m = e.mtp;
     if (m.d_gdp_commit) return;
@@ -675,7 +692,7 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
             if (prepare_sampler) prepare_sampler(1);
             am[0] = sampler(0);
         } else {
-            am[0] = e.argmax_row0();
+            am[0] = ncx_allowed_argmax(e, 0, e.argmax_row0());
         }
     } else {
         static const bool wlog = std::getenv("NCX_SPEC_WLOG") != nullptr;
@@ -703,6 +720,7 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
             }
         } else {
             e.argmax_rows(K + 1, am);
+            for (int r = 0; r <= K; ++r) am[r] = ncx_allowed_argmax(e, r, am[r]);
             while (n_acc < K && am[n_acc] == chain[(size_t)n_acc]) ++n_acc;
             // an accepted draft that is an EOS ends the answer there; and no more than the budget may be committed: roll the state back to that row, so the engine state
             // (position, recurrent state) is exactly what a plain run has at the end (the EOS is never fed). The bonus is am[n_acc] == that draft.
