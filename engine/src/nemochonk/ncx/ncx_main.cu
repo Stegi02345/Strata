@@ -745,7 +745,7 @@ struct Engine {
         std::fprintf(stderr, "[ncx] experts beside the mixer: second stream (NCX_PAR)\n");
         return par_ready = true;
     }
-    int opt_mask = std::getenv("NCX_OPT") ? std::atoi(std::getenv("NCX_OPT")) : ~(256 | 1073741824);  // 256 (doorman) and 1073741824 (shared expert in one launch) were measured slower: off
+    int opt_mask = std::getenv("NCX_OPT") ? std::atoi(std::getenv("NCX_OPT")) : ~(256 | 268435456 | 1073741824);  // 256 (doorman) and 1073741824 (shared expert in one launch) were measured slower, 268435456 (posted sampler) brought nothing: off
     int ab_mask = std::getenv("NCX_AB") ? std::atoi(std::getenv("NCX_AB")) : 0;
     bool opt(int bit) const { return (opt_mask & bit) && (ab_use || !(ab_mask & bit)); }
     bool ab_use = true;

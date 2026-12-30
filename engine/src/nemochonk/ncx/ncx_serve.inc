@@ -446,9 +446,45 @@ static int ncx_sample_gpu_ptr(Engine& e, const float* d_row_logits, std::vector<
         const float offset = (top_p >= 1.0f && min_p > 0.f)
             ? minp_off
             : (min_p > 0.f ? std::min(minp_off, -16.0f * temp) : -16.0f * temp);
-        CK(cudaMemsetAsync(d_cnt, 0, sizeof(int32_t), e.st));
+        // NCX_OPT 268435456: a kernel posts count + first 256 candidates into mapped host memory, the host polls; no copy command that could queue behind expert copies
+        static uint8_t *p_h = nullptr, *p_d = nullptr;
+        static bool p_ok = false, p_init = false, p_zero = false;
+        static uint32_t p_seq = 0;
+        if (!p_init) {
+            p_init = true;
+            p_ok = cudaHostAlloc((void**)&p_h, 128 + 256 * sizeof(ncx::LogitCand), cudaHostAllocMapped) == cudaSuccess && cudaHostGetDevicePointer((void**)&p_d, p_h, 0) == cudaSuccess;
+            if (p_ok) std::memset(p_h, 0, 128); else (void)cudaGetLastError();
+        }
+        const bool post = p_ok && e.opt(268435456);
+        if (!(post && p_zero)) CK(cudaMemsetAsync(d_cnt, 0, sizeof(int32_t), e.st));
+        p_zero = false;
         ncx::launch_filter_logits(d_row_logits, VOCAB, e.d_amax_val, offset, d_cnt, d_cands, MAX_CAND, e.st,
                                   top_k, d_hist, d_cut);
+        if (post) {
+            ncx::launch_post_ids(d_cnt, 1, d_cands, 256 * 4, (int*)(p_d + 64), p_d + 128, p_d, ++p_seq, e.st);
+            CK(cudaMemsetAsync(d_cnt, 0, sizeof(int32_t), e.st));  // for the next token, while the host samples
+            p_zero = true;
+            (void)cudaStreamQuery(e.st);
+            const volatile uint32_t* f = (const volatile uint32_t*)p_h;
+            const double t0 = now_s();
+            for (unsigned n = 1; *f != p_seq; ++n) {
+                Engine::fs_pause();
+                if ((n & 1023) == 0 && now_s() - t0 > 0.05) { CK(cudaStreamSynchronize(e.st)); break; }
+            }
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (*f != p_seq) { std::fprintf(stderr, "[ncx] sampler: the candidates did not arrive\n"); std::exit(7); }
+            static bool said = false;
+            if (!said) { said = true; std::fprintf(stderr, "[ncx] sampler: candidates posted to host memory (NCX_OPT 268435456)\n"); }
+            const int pc = *(const int*)(p_h + 64);
+            if (pc > 0 && pc <= 256) return ncx_sample_cands((ncx::LogitCand*)(p_h + 128), pc, temp, top_p, min_p, top_k, rng);
+            if (pc > 256 && pc <= MAX_CAND) {
+                CK(cudaMemcpyAsync(h_cands, d_cands, (size_t)pc * sizeof(ncx::LogitCand), cudaMemcpyDeviceToHost, e.st));
+                CK(cudaStreamSynchronize(e.st));
+                return ncx_sample_cands(h_cands, pc, temp, top_p, min_p, top_k, rng);
+            }
+            CK(cudaMemcpy(row.data(), d_row_logits, (size_t)VOCAB * 4, cudaMemcpyDeviceToHost));
+            return ncx_sample(row, temp, top_p, min_p, top_k, rng);
+        }
         CK(cudaMemcpyAsync(h_cnt, d_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost, e.st));
         const int first = e.opt(8192) ? 256 : 0;  // the usual few candidates come with the count: one wait instead of two
         if (first) CK(cudaMemcpyAsync(h_cands, d_cands, (size_t)first * sizeof(ncx::LogitCand), cudaMemcpyDeviceToHost, e.st));
