@@ -1038,7 +1038,10 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         // ---- prefill ----
         const int n = (int)ids.size();
         // P08: check elastic/streamed KV capacity upfront and return ERR context_memory instead of exiting the engine process.
-        if ((e.kv_elastic && !e.ensure_kv_for(n)) || (e.kv_stream_on && !e.ensure_kv_host_for(n, /*fatal=*/false))) {
+        // The room for the first tokens of the answer is taken now: growing in the middle of the answer stops the card for 20 ms and takes expert slots away.
+        static const int kv_ahead = std::getenv("NCX_KV_AHEAD") ? std::atoi(std::getenv("NCX_KV_AHEAD")) : 2048;
+        const int kv_want = (int)std::min<long long>(e.max_ctx, (long long)n + std::min<long long>(kv_ahead, std::max<long long>(0, (long long)max_new)));
+        if ((e.kv_elastic && !(kv_want > n && e.ensure_kv_for(kv_want)) && !e.ensure_kv_for(n)) || (e.kv_stream_on && !e.ensure_kv_host_for(n, /*fatal=*/false))) {
             e.reset();
             e.mtp.reset_ring(0);
             live.clear();
