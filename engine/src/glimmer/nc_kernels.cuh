@@ -245,6 +245,10 @@ bool glimmer_gemv_ffn_swiglu_to_q8_1(int qtype_gate, const void* W_gate,
                                      void* Y_q8_1_out,
                                      int K, int N, int T, cudaStream_t stream);
 
+// Second half of the mixed-format path above: Y_q8_1_out = Q8_1(SiLU(Y_gate) * (X * W_up^T)). Gate may come from any kernel.
+bool glimmer_gemv_ffn_up_q8_1(int qtype_up, const void* W_up, const void* X_q8_1, const float* Y_gate,
+                              void* Y_q8_1_out, int K, int N, int T, cudaStream_t stream);
+
 // Fused dual-output Q8_1 GEMV for same-qtype projection pairs (e.g. attn_q + attn_gate):
 // computes Y0 = X * W0^T (N0 rows) and Y1 = X * W1^T (N1 rows) in one launch, sharing X_q8_1
 // (and dual-row MLP when N0 == N1).

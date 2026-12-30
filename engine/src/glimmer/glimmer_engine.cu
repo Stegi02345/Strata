@@ -3488,6 +3488,9 @@ struct GlimmerEngine::Impl {
         // 10b2. Load-time zero-overhead sm_86 in-place 16-row MMA-tiled repack for Q4_K / Q6_K (0 extra VRAM).
         repack_model_tiled_sm86();
 
+        // 10b3. Zero-overhead in-place tiles for IQ3_S / IQ3_XXS / IQ2_S. Runs before 10c, which then handles the remaining formats.
+        if (!flags.disable_sm86_iq_tiled && !disable_tc16) repack_model_tiled_sm86(true);
+
         // 10c. Automatic lossless VRAM-headroom IQ* -> R4 TC-tile repacking (zero env vars, dynamically evictable).
         repack_model_iq_headroom(plan.arch);
 
@@ -3826,7 +3829,7 @@ struct GlimmerEngine::Impl {
 
     // ---- Load-Time Zero-Overhead Ampere sm_86 16-Row MMA-Tiled Q4_K / Q6_K Repack ----
 
-    void repack_model_tiled_sm86() {
+    void repack_model_tiled_sm86(bool iq_pass = false) {
         if (flags.disable_sm86_tiled) return;
 
         bool any_sm86 = false;
@@ -3836,14 +3839,14 @@ struct GlimmerEngine::Impl {
         if (!any_sm86) return;
 
         const double t0 = now_sec();
-        int cnt[8] = {};
+        int cnt[16] = {};
         size_t total_bytes = 0;
         const void* old_out_ptr = model.output_weight.d_ptr;
 
-        auto repack_one = [&](GpuMatrix& mat) {
+        auto repack_one = [&](GpuMatrix& mat, bool is_ffn = false) {
             if (mat.d_ptr == nullptr || !mat.owns_mem || mat.packed || mat.nvfp4_prepacked) return;
             if (mat.d_repack != nullptr || mat.sm86_tiled_kind != tiled86::kNone) return;
-            const int kind = tiled86::tiled_kind_for_qtype(mat.qtype);
+            const int kind = iq_pass ? tiled86::iq_tiled_kind_for_role(mat.qtype, is_ffn) : tiled86::tiled_kind_for_qtype(mat.qtype);
             if (!tiled86::is_inplace_tiled(kind)) return;
             if (mat.n_in < 256 || (mat.n_in & 255) != 0 || mat.n_out < 16 || (mat.n_out & 15) != 0) return;
             const int d = mat.device;
@@ -3885,9 +3888,16 @@ struct GlimmerEngine::Impl {
             repack_one(lw.wkv);
             repack_one(lw.wgate);
             repack_one(lw.wo);
-            repack_one(lw.wffn_gate);
-            repack_one(lw.wffn_up);
-            repack_one(lw.wffn_down);
+            repack_one(lw.wffn_gate, true);
+            repack_one(lw.wffn_up, true);
+            repack_one(lw.wffn_down, true);
+        }
+        if (iq_pass) {
+            const int n_iq = cnt[tiled86::kIQ3S] + cnt[tiled86::kIQ3XXS] + cnt[tiled86::kIQ2S];
+            std::fprintf(stderr, "[glimmer] sm86_iq_tiled: %d IQ3_S + %d IQ3_XXS + %d IQ2_S = %d (%.2f GiB, +0.0 MiB) in %.0f ms\n",
+                         cnt[tiled86::kIQ3S], cnt[tiled86::kIQ3XXS], cnt[tiled86::kIQ2S], n_iq,
+                         static_cast<double>(total_bytes) / (1024.0 * 1024.0 * 1024.0), (now_sec() - t0) * 1000.0);
+            return;
         }
         // Keep output_weight raw if BitplaneHead Stage 2 reads raw GGUF blocks from it.
         if (!use_bitplane_head) {
@@ -4042,6 +4052,7 @@ struct GlimmerEngine::Impl {
 
         auto add_cand = [&](GpuMatrix& m, int layer, int role_order, int role_bonus) {
             if (!m.d_ptr || !m.owns_mem || m.packed || m.d_repack != nullptr) return;
+            if (tiled86::is_inplace_tiled(m.sm86_tiled_kind)) return; // no longer in GGUF layout
             const int mode = r4::repack_mode_for_qtype(m.qtype);
             if (mode < 0) return;
             // On SM80+, IQ3_S (3.44 bpw) and IQ3_XXS (3.06 bpw) already saturate native TC kernels (511-692 GB/s);
@@ -4644,7 +4655,7 @@ struct GlimmerEngine::Impl {
                 }
             }
             if (tiled86::is_inplace_tiled(mat.sm86_tiled_kind)) {
-                if (!tiled86::launch_tiled_gemv(mat.sm86_tiled_kind, mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream)) {
+                if (!tiled86::launch_tiled_gemv(mat.sm86_tiled_kind, mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream, w.kv_part_o, w.kv_part_o_floats, w.sm_count)) {
                     throw std::runtime_error("tiled86::launch_tiled_gemv failed kind=" + std::to_string(mat.sm86_tiled_kind));
                 }
                 return;
@@ -4677,7 +4688,7 @@ struct GlimmerEngine::Impl {
                 if (tiled86::is_inplace_tiled(mat.sm86_tiled_kind) &&
                     tiled86::launch_tiled_tc(mat.sm86_tiled_kind, mat.d_ptr, w.q8_1, y_f32,
                                              w.kv_part_o, w.kv_part_o_floats,
-                                             K, N, T, w.stream)) {
+                                             K, N, T, w.stream, w.sm_count)) {
                     return;
                 }
                 if (const void* rp = r4_tiled_ptr(mat); rp != nullptr &&
@@ -4753,7 +4764,7 @@ struct GlimmerEngine::Impl {
                 return;
             }
             if (tiled86::is_inplace_tiled(mat.sm86_tiled_kind) &&
-                tiled86::launch_tiled_gemv(mat.sm86_tiled_kind, mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream)) {
+                tiled86::launch_tiled_gemv(mat.sm86_tiled_kind, mat.d_ptr, w.q8_1, y_f32, K, N, T, w.stream, w.kv_part_o, w.kv_part_o_floats, w.sm_count)) {
                 return;
             }
             if (const void* rp = r4_tiled_ptr(mat); rp != nullptr &&
@@ -5153,7 +5164,7 @@ struct GlimmerEngine::Impl {
                 if (time_dn) cudaEventRecord(ev_op0.get(), w.stream);
                 bool dn_ok = false;
                 if (tiled86::is_inplace_tiled(lw.wffn_down.sm86_tiled_kind)) {
-                    dn_ok = tiled86::launch_tiled_gemv(lw.wffn_down.sm86_tiled_kind, lw.wffn_down.d_ptr, w.ffn_q8_1, w.branch, ff_dim, H, T, w.stream);
+                    dn_ok = tiled86::launch_tiled_gemv(lw.wffn_down.sm86_tiled_kind, lw.wffn_down.d_ptr, w.ffn_q8_1, w.branch, ff_dim, H, T, w.stream, w.kv_part_o, w.kv_part_o_floats, w.sm_count);
                 } else if (const void* rp = r4_tiled_ptr(lw.wffn_down); rp != nullptr &&
                            (lw.wffn_down.d_repack == nullptr || lw.wffn_down.repack_mode == r4::R4_IQ3S_32 || lw.wffn_down.repack_mode == r4::R4_IQ3XXS_32)) {
                     dn_ok = tiled86::launch_r4_tiled_gemv(lw.wffn_down.repack_mode, rp, w.ffn_q8_1, w.branch, ff_dim, H, T, w.stream);
@@ -5188,11 +5199,18 @@ struct GlimmerEngine::Impl {
             prof_op_cat = -1;
             return;
         }
+        // Tiled gate and/or up: one launch when both are tiled, otherwise two launches with the fused SwiGLU epilogue.
+        const auto gu_kind = [](const GpuMatrix& m) { return (m.sm86_tiled_kind == tiled86::kR4 && m.d_repack != nullptr) ? static_cast<int>(tiled86::kNone) : static_cast<int>(m.sm86_tiled_kind); };
+        const int gu_kg = gu_kind(lw.wffn_gate), gu_ku = gu_kind(lw.wffn_up);
+        const bool gu_tiled = !flags.disable_sm86_iq_tiled && (gu_kg != tiled86::kNone || gu_ku != tiled86::kNone) &&
+                              (gu_kg == tiled86::kNone || tiled86::is_gu_kind(gu_kg)) &&
+                              (gu_ku == tiled86::kNone || tiled86::is_gu_kind(gu_ku)) &&
+                              w.ffn_q8_1 != nullptr && !is_float_qtype(lw.wffn_down.qtype) && lw.wffn_down.nvfp4_scale == 1.0f &&
+                              (ff_dim & 31) == 0 && (H & 255) == 0;
         const bool can_fused_swiglu_gemv =
             (T >= 1 && T <= 3 &&
              !w.sm120_w2.supports_decode(lw.wffn_gate.qtype, T, lw.wffn_gate.n_out, lw.wffn_gate.n_in, lw.wffn_gate.d_ptr) &&
-             !d_ptr_is_tiled(lw.wffn_gate) &&
-             !d_ptr_is_tiled(lw.wffn_up) &&
+             (gu_tiled || (!d_ptr_is_tiled(lw.wffn_gate) && !d_ptr_is_tiled(lw.wffn_up))) &&
              !lw.wffn_gate.packed && !lw.wffn_up.packed && !lw.wffn_down.packed &&
              !lw.wffn_gate.nvfp4_prepacked && !lw.wffn_up.nvfp4_prepacked &&
              !lw.wffn_down.nvfp4_prepacked &&
@@ -5211,7 +5229,19 @@ struct GlimmerEngine::Impl {
                 w.q8_1_valid = true;
                 w.x_f16_fmt = ActBufFormat::Invalid;
             }
-            if (direct_q8_dn) {
+            if (gu_tiled) {
+                bool ok = tiled86::launch_tiled_ffn_gu_hetero(gu_kg, lw.wffn_gate.d_ptr, gu_ku, lw.wffn_up.d_ptr,
+                                                              w.q8_1, w.ffn_q8_1, H, ff_dim, T, w.stream);
+                if (!ok) {
+                    ok = (gu_kg != tiled86::kNone)
+                        ? tiled86::launch_tiled_gemv(gu_kg, lw.wffn_gate.d_ptr, w.q8_1, w.ffn_act, H, ff_dim, T, w.stream)
+                        : glimmer_gemv_q8_1(lw.wffn_gate.qtype, lw.wffn_gate.d_ptr, w.q8_1, w.ffn_act, H, ff_dim, T, w.stream);
+                    ok = ok && ((gu_ku != tiled86::kNone)
+                        ? tiled86::launch_tiled_ffn_up_q81(gu_ku, lw.wffn_up.d_ptr, w.q8_1, w.ffn_act, w.ffn_q8_1, H, ff_dim, T, w.stream)
+                        : glimmer_gemv_ffn_up_q8_1(lw.wffn_up.qtype, lw.wffn_up.d_ptr, w.q8_1, w.ffn_act, w.ffn_q8_1, H, ff_dim, T, w.stream));
+                }
+                if (!ok) throw std::runtime_error("sm86 tiled ffn gate/up failed on layer " + std::to_string(l));
+            } else if (direct_q8_dn) {
                 if (!glimmer_gemv_ffn_swiglu_to_q8_1(
                         lw.wffn_gate.qtype, lw.wffn_gate.d_ptr,
                         lw.wffn_up.qtype, lw.wffn_up.d_ptr,
@@ -5248,7 +5278,7 @@ struct GlimmerEngine::Impl {
                 if (time_dn) cudaEventRecord(ev_op0.get(), w.stream);
                 bool dn_ok = false;
                 if (tiled86::is_inplace_tiled(lw.wffn_down.sm86_tiled_kind)) {
-                    dn_ok = tiled86::launch_tiled_gemv(lw.wffn_down.sm86_tiled_kind, lw.wffn_down.d_ptr, w.ffn_q8_1, w.branch, ff_dim, H, T, w.stream);
+                    dn_ok = tiled86::launch_tiled_gemv(lw.wffn_down.sm86_tiled_kind, lw.wffn_down.d_ptr, w.ffn_q8_1, w.branch, ff_dim, H, T, w.stream, w.kv_part_o, w.kv_part_o_floats, w.sm_count);
                 } else if (const void* rp = r4_tiled_ptr(lw.wffn_down); rp != nullptr &&
                            (lw.wffn_down.d_repack == nullptr || lw.wffn_down.repack_mode == r4::R4_IQ3S_32 || lw.wffn_down.repack_mode == r4::R4_IQ3XXS_32)) {
                     dn_ok = tiled86::launch_r4_tiled_gemv(lw.wffn_down.repack_mode, rp, w.ffn_q8_1, w.branch, ff_dim, H, T, w.stream);
@@ -5308,8 +5338,10 @@ struct GlimmerEngine::Impl {
                                         lw.wffn_gate.sm86_tiled_kind == tiled86::kQ3K ||
                                         lw.wffn_gate.sm86_tiled_kind == tiled86::kQ2K ||
                                         lw.wffn_gate.sm86_tiled_kind == tiled86::kIQ4XS));
+        const bool can_hetero_gu = !flags.disable_sm86_iq_tiled && !can_inp_tiled_gu &&
+                                   tiled86::is_gu_kind(lw.wffn_gate.sm86_tiled_kind) && tiled86::is_gu_kind(lw.wffn_up.sm86_tiled_kind);
         if (can_fuse_dn && allow_tc16(w) && T >= 4 && T <= 64 &&
-            w.ffn_q8_1 != nullptr && (can_r4_tiled_gu || can_inp_tiled_gu) &&
+            w.ffn_q8_1 != nullptr && (can_r4_tiled_gu || can_inp_tiled_gu || can_hetero_gu) &&
             lw.wffn_gate.n_out == ff_dim && lw.wffn_up.n_out == ff_dim &&
             !is_float_qtype(lw.wffn_down.qtype) && lw.wffn_down.nvfp4_scale == 1.0f && (ff_dim & 255) == 0) {
             const bool time_gu = prof_ops_active && ev_op0 && w.dev == 0 && T == prof_op_t_filter;
@@ -5323,6 +5355,10 @@ struct GlimmerEngine::Impl {
                 ? tiled86::launch_r4_tiled_ffn_gu_hetero_tc(
                     lw.wffn_gate.repack_mode, r4_tiled_ptr(lw.wffn_gate),
                     lw.wffn_up.repack_mode, r4_tiled_ptr(lw.wffn_up),
+                    w.q8_1, w.ffn_q8_1, lw.wffn_gate.n_in, ff_dim, T, w.stream)
+                : can_hetero_gu
+                ? tiled86::launch_tiled_ffn_gu_hetero(
+                    lw.wffn_gate.sm86_tiled_kind, lw.wffn_gate.d_ptr, lw.wffn_up.sm86_tiled_kind, lw.wffn_up.d_ptr,
                     w.q8_1, w.ffn_q8_1, lw.wffn_gate.n_in, ff_dim, T, w.stream)
                 : tiled86::launch_tiled_ffn_gu_tc(
                     lw.wffn_gate.sm86_tiled_kind, lw.wffn_gate.d_ptr, lw.wffn_up.d_ptr,
@@ -5348,7 +5384,7 @@ struct GlimmerEngine::Impl {
                 if (tiled86::is_inplace_tiled(lw.wffn_down.sm86_tiled_kind)) {
                     dn_ok = tiled86::launch_tiled_tc(
                         lw.wffn_down.sm86_tiled_kind, lw.wffn_down.d_ptr, w.ffn_q8_1, w.branch,
-                        w.kv_part_o, w.kv_part_o_floats, ff_dim, lw.wffn_down.n_out, T, w.stream);
+                        w.kv_part_o, w.kv_part_o_floats, ff_dim, lw.wffn_down.n_out, T, w.stream, w.sm_count);
                 } else if (const void* rp = r4_tiled_ptr(lw.wffn_down); rp != nullptr) {
                     dn_ok = tiled86::launch_r4_tiled_tc(
                         lw.wffn_down.repack_mode, rp, w.ffn_q8_1, w.branch,
@@ -5429,7 +5465,7 @@ struct GlimmerEngine::Impl {
                 if (tiled86::is_inplace_tiled(lw.wffn_down.sm86_tiled_kind)) {
                     dn_ok = tiled86::launch_tiled_tc(
                         lw.wffn_down.sm86_tiled_kind, lw.wffn_down.d_ptr, w.ffn_q8_1, w.branch,
-                        w.kv_part_o, w.kv_part_o_floats, ff_dim, lw.wffn_down.n_out, T, w.stream);
+                        w.kv_part_o, w.kv_part_o_floats, ff_dim, lw.wffn_down.n_out, T, w.stream, w.sm_count);
                 } else if (const void* rp = r4_tiled_ptr(lw.wffn_down); rp != nullptr) {
                     dn_ok = tiled86::launch_r4_tiled_tc(
                         lw.wffn_down.repack_mode, rp, w.ffn_q8_1, w.branch,
@@ -7050,7 +7086,8 @@ struct GlimmerEngine::Impl {
                        ((r4_tiled_ptr(lw.wq) != nullptr && r4_tiled_ptr(lw.wgate) != nullptr) ||
                         (lw.wq.sm86_tiled_kind == lw.wgate.sm86_tiled_kind &&
                          (lw.wq.sm86_tiled_kind == tiled86::kQ4K || lw.wq.sm86_tiled_kind == tiled86::kQ3K ||
-                          lw.wq.sm86_tiled_kind == tiled86::kQ2K || lw.wq.sm86_tiled_kind == tiled86::kIQ4XS)))) {
+                          lw.wq.sm86_tiled_kind == tiled86::kQ2K || lw.wq.sm86_tiled_kind == tiled86::kIQ4XS ||
+                          lw.wq.sm86_tiled_kind == tiled86::kIQ3S)))) {
                 const bool time_this = prof_ops_active && ev_op0 && w.dev == 0 && T == prof_op_t_filter;
                 if (time_this) cudaEventRecord(ev_op0.get(), w.stream);
                 if (!w.q8_1_valid) {
