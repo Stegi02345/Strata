@@ -974,6 +974,18 @@ struct Engine {
     double learn_rows = 0;                     // counted tokens (decayed)
     long learn_step = 0, learn_new = 0;
     bool learn_now = false;
+    // fast hand-over between card and CPU experts (NCX_FAST_SYNC, bit 1: router ids + latent posted into host memory, bit 2: combine queued behind a flag)
+    bool fs_ids = false, fs_gate = false;
+    uint8_t* fs_host = nullptr;                // pinned: [0] ids sequence, [16] CPU-done sequence (both uint32)
+    uint8_t* fs_dev = nullptr;
+    int32_t* fs_ids_dev = nullptr;
+    void* fs_lat_dev = nullptr;
+    uint32_t fs_ids_seq = 0, fs_gate_seq = 0;
+    static void fs_pause() {
+#if defined(_M_X64) || defined(__x86_64__)
+        _mm_pause();
+#endif
+    }
     void learn_init();
     void learn_apply();
     void learn_merge();
@@ -1070,7 +1082,7 @@ struct Engine {
     cudaStream_t stc = nullptr;
     cudaEvent_t ev_copy = nullptr, ev_ids = nullptr;
     cudaEvent_t ev_cp[2] = {}, ev_comp[2] = {};  // prefill pipeline: copy of group i+1 overlaps the compute of group i
-    struct PoolPending { std::vector<std::vector<int>> by_e; std::vector<int> touched, grp, cpair, res_list, tmp_scratch; std::vector<ncx::NcxCpuExpertJob> cjobs; int base_g = 0; bool active = false; bool early = false; bool redo = false; } pp;
+    struct PoolPending { std::vector<std::vector<int>> by_e; std::vector<int> touched, grp, cpair, res_list, tmp_scratch; std::vector<ncx::NcxCpuExpertJob> cjobs; int base_g = 0; bool active = false; bool early = false; bool redo = false; bool posted = false; } pp;
     std::unique_ptr<ncx::NcxCpuExpertPool> cpool;
     // two-GPU expert parallelism (ncx_peer): peer_dev >= 0 splits the routed experts over device 0 and peer_dev
     std::unique_ptr<ncx::PeerExperts> peer;
@@ -3678,6 +3690,20 @@ void Engine::setup_experts() {
                     cpu_mapped = false;
                 }
             }
+#if !defined(STRATA_USE_HIP)
+            {
+                const int fs = std::getenv("NCX_FAST_SYNC") ? std::atoi(std::getenv("NCX_FAST_SYNC")) : 3;
+                bool ok = fs > 0 && cudaHostAlloc((void**)&fs_host, 64, cudaHostAllocMapped) == cudaSuccess && cudaHostGetDevicePointer((void**)&fs_dev, fs_host, 0) == cudaSuccess;
+                if (ok) {
+                    std::memset(fs_host, 0, 64);
+                    fs_gate = (fs & 2) && cpu_mapped;
+                    fs_ids = (fs & 1) && cudaHostGetDevicePointer((void**)&fs_ids_dev, h_ids, 0) == cudaSuccess &&
+                             cudaHostGetDevicePointer(&fs_lat_dev, h_lat.data(), 0) == cudaSuccess;
+                }
+                if (!fs_ids) (void)cudaGetLastError();
+                std::fprintf(stderr, "[ncx] fast sync: router ids posted %s, combine queued behind the CPU experts %s\n", fs_ids ? "on" : "off", fs_gate ? "on" : "off");
+            }
+#endif
             std::fprintf(stderr, "[ncx] CPU experts: %d threads (%s), misses of decode steps are computed in place from RAM; promotion after %d misses\n", thr, cpool->isa(), cpu_admit);
         }
 #if !defined(STRATA_USE_HIP)
@@ -5730,7 +5756,35 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         }
         pp.tmp_scratch.clear();
         if (!pp.cjobs.empty()) {
+            static const bool ht_cpu = std::getenv("NCX_HT") != nullptr;
+            const double tw0 = ht_cpu ? now_s() : 0;
+            const bool gate = fs_gate && cpu_mapped && T <= 8;
+            const double tg0 = gate ? now_s() : 0;
+            if (gate) {  // queue the scatter + combine now, behind a kernel that waits for the CPU's flag: no launch latency after the CPU is done
+                std::memcpy(h_cpidx_m, pp.cpair.data(), pp.cpair.size() * 4);
+                ncx::launch_wait_flag(fs_dev + 16, ++fs_gate_seq, st);
+                ncx::launch_scatter_rows(d_ycpu_m, d_cpidx_m, (int)pp.cjobs.size(), xs.y, st);
+                ncx::launch_expert_combine(xs.y, d_topk_wts, T, TOPK, d_zroute, st);
+                (void)cudaStreamQuery(st);  // Windows: hand the queued work to the card
+            }
             cpool->wait();
+            if (gate) {
+                std::atomic_thread_fence(std::memory_order_release);
+                *(volatile uint32_t*)(fs_host + 16) = fs_gate_seq;
+            }
+            if (ht_cpu && T == 1) {  // how long the CPU experts take and how long the host waits for them, by number of experts
+                static double us[5] = {}, wt[5] = {};
+                static long nb[5] = {}, all = 0;
+                const int b = std::min(4, (int)pp.cjobs.size());
+                us[b] += cpool->last_batch_us(); wt[b] += (now_s() - tw0) * 1e6; ++nb[b];
+                if (++all % 4096 == 0) for (int i = 1; i < 5; ++i) if (nb[i])
+                    std::fprintf(stderr, "[ht-cpu] %d%s experts: %ld batches, compute %.0f us, host waits %.0f us\n", i, i == 4 ? "+" : "", nb[i], us[i] / nb[i], wt[i] / nb[i]);
+            }
+            if (gate && now_s() - tg0 < 0.2) {  // the waiting kernel gives up after about 0.5 s; then (process suspended ...) the two launches are repeated below
+                pp.active = false;
+                return;
+            }
+            if (gate) CK(cudaStreamSynchronize(st));
             if (cpu_mapped && T <= 8) {  // sp-moe: the CPU experts wrote into mapped pinned memory; the scatter kernel reads it in place (no H2D behind a promotion on the copy engine)
                 std::memcpy(h_cpidx_m, pp.cpair.data(), pp.cpair.size() * 4);
                 ncx::launch_scatter_rows(d_ycpu_m, d_cpidx_m, (int)pp.cjobs.size(), xs.y, st);
@@ -5757,8 +5811,10 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             tab_flush(l.moe_slot);
         }
         pp.early = early_on && d_tab_all && decode_like && !peer && taps_dir.empty() && !sub_cb;
-        CK(cudaMemcpyAsync(h_ids, d_topk_ids, (size_t)P * 4, cudaMemcpyDeviceToHost, st));
-        if (use_cpu) CK(cudaMemcpyAsync(h_lat.data(), d_latent, (size_t)T * LAT * 2, cudaMemcpyDeviceToHost, st));
+        pp.posted = fs_ids && decode_like && !peer && phase == 1 && use_cpu;
+        if (pp.posted) ncx::launch_post_ids(d_topk_ids, P, d_latent, T * LAT, fs_ids_dev, fs_lat_dev, fs_dev, ++fs_ids_seq, st);
+        else CK(cudaMemcpyAsync(h_ids, d_topk_ids, (size_t)P * 4, cudaMemcpyDeviceToHost, st));
+        if (use_cpu && !pp.posted) CK(cudaMemcpyAsync(h_lat.data(), d_latent, (size_t)T * LAT * 2, cudaMemcpyDeviceToHost, st));
         ncx::launch_expert_prep(d_latent, T, xs, st);
         CK(cudaEventRecord(ev_ids, st));  // the host waits for the ids on this event, not for the whole stream: the early expert launch below is queued behind it
 #if defined(STRATA_USE_HIP)
@@ -5782,6 +5838,16 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             return;
         }
         CK(cudaEventSynchronize(ev_ids));
+    } else if (pp.posted) {  // the card wrote ids + latent straight into host memory; poll the sequence number instead of the driver's event
+        (void)cudaStreamQuery(st);  // Windows: hand the queued work to the card
+        const volatile uint32_t* f = (const volatile uint32_t*)fs_host;
+        const double t0 = now_s();
+        for (unsigned n = 1; *f != fs_ids_seq; ++n) {
+            fs_pause();
+            if ((n & 1023) == 0 && now_s() - t0 > 0.05) { CK(cudaEventSynchronize(ev_ids)); break; }
+        }
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (*f != fs_ids_seq) { std::fprintf(stderr, "[ncx] fast sync: the router ids did not arrive\n"); std::exit(7); }
     } else {
         CK(cudaEventSynchronize(ev_ids));
     }

@@ -40,6 +40,7 @@ public:
     void submit(const NcxCpuExpertJob* jobs, int n);
     void wait();
     int threads() const;
+    double last_batch_us() const;  // submit -> last item done of the batch waited for last (diagnostics)
     const char* isa() const;  // "avx512", "avx2" or "scalar"
     // force a kernel set ("avx512", "avx2", "scalar"); returns false if the CPU lacks it. For tests.
     bool force_isa(const char* name);

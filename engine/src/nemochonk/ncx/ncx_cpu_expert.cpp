@@ -342,6 +342,7 @@ struct NcxCpuExpertPool::Impl {
             const int64_t v = ctr.fetch_sub(1, std::memory_order_acq_rel);
             if (v <= 0) return;
             do_item(total_items - (int)v);  // claim order = item order (phase-1 items first)
+            if (done.load(std::memory_order_relaxed) == total_items - 1) t_done = std::chrono::steady_clock::now();  // only the last item can see this
             done.fetch_add(1, std::memory_order_release);
         }
     }
@@ -372,6 +373,7 @@ struct NcxCpuExpertPool::Impl {
         }
     }
 
+    std::chrono::steady_clock::time_point t_sub{}, t_done{};
     bool pending = false;  // a submitted batch not yet waited for
     void finish() {
         work();
@@ -406,6 +408,7 @@ NcxCpuExpertPool::~NcxCpuExpertPool() {
 }
 
 int NcxCpuExpertPool::threads() const { return p_->nthreads; }
+double NcxCpuExpertPool::last_batch_us() const { return std::chrono::duration<double, std::micro>(p_->t_done - p_->t_sub).count(); }
 const char* NcxCpuExpertPool::isa() const { return p_->isa_name; }
 
 bool NcxCpuExpertPool::force_isa(const char* name) {
@@ -449,6 +452,7 @@ void NcxCpuExpertPool::submit(const NcxCpuExpertJob* jobs, int n) {
     Impl& I = *p_;
     if (I.pending) I.finish();
     if (n <= 0) return;
+    I.t_sub = std::chrono::steady_clock::now();
     if (n > (1 << 20)) {  // keep item indices small; run the head synchronously
         run(jobs, 1 << 20);
         submit(jobs + (1 << 20), n - (1 << 20));

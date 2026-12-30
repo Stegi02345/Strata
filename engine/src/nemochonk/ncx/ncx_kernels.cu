@@ -1656,6 +1656,25 @@ __global__ void k_scatter_rows(const float* __restrict__ src, const int* __restr
     if (r >= n) return;
     for (int j = threadIdx.x; j < 768; j += blockDim.x) y[(size_t)pidx[r] * 768 + j] = src[(size_t)r * 768 + j];
 }
+// fast hand-over: ids + latent into mapped host memory, then the sequence number the host polls
+__global__ void k_post_ids(const int* __restrict__ ids, int P, const uint32_t* __restrict__ lat, int nw, int* __restrict__ h_ids, uint32_t* __restrict__ h_lat,
+                           volatile uint32_t* flag, uint32_t seq) {
+    for (int i = threadIdx.x; i < P; i += blockDim.x) h_ids[i] = ids[i];
+    for (int i = threadIdx.x; i < nw; i += blockDim.x) h_lat[i] = lat[i];
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) *flag = seq;
+}
+void launch_post_ids(const int* ids, int P, const void* lat, int n_bf16, int* h_ids, void* h_lat, void* flag, uint32_t seq, cudaStream_t st) {
+    k_post_ids<<<1, 256, 0, st>>>(ids, P, (const uint32_t*)lat, n_bf16 / 2, h_ids, (uint32_t*)h_lat, (volatile uint32_t*)flag, seq);
+}
+// holds the stream until the CPU has written its sequence number; gives up after about 10^9 clocks (0.5 s) so a stalled host can never hang the card
+__global__ void k_wait_flag(const volatile uint32_t* flag, uint32_t seq) {
+    const long long t0 = clock64();
+    while (*flag != seq && clock64() - t0 < 900000000ll) {}
+    __threadfence_system();
+}
+void launch_wait_flag(const void* flag, uint32_t seq, cudaStream_t st) { k_wait_flag<<<1, 1, 0, st>>>((const volatile uint32_t*)flag, seq); }
 void launch_scatter_rows(const float* src, const int* pidx, int n, float* y, cudaStream_t st) {
     if (n > 0) k_scatter_rows<<<n, 256, 0, st>>>(src, pidx, n, y);
 }
