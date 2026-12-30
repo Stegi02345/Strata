@@ -450,8 +450,11 @@ static int ncx_sample_gpu_ptr(Engine& e, const float* d_row_logits, std::vector<
         ncx::launch_filter_logits(d_row_logits, VOCAB, e.d_amax_val, offset, d_cnt, d_cands, MAX_CAND, e.st,
                                   top_k, d_hist, d_cut);
         CK(cudaMemcpyAsync(h_cnt, d_cnt, sizeof(int32_t), cudaMemcpyDeviceToHost, e.st));
+        const int first = e.opt(8192) ? 256 : 0;  // the usual few candidates come with the count: one wait instead of two
+        if (first) CK(cudaMemcpyAsync(h_cands, d_cands, (size_t)first * sizeof(ncx::LogitCand), cudaMemcpyDeviceToHost, e.st));
         CK(cudaStreamSynchronize(e.st));
         const int cnt = (int)*h_cnt;
+        if (cnt > 0 && cnt <= first) return ncx_sample_cands(h_cands, cnt, temp, top_p, min_p, top_k, rng);
         if (cnt > 0 && cnt <= MAX_CAND) {
             CK(cudaMemcpyAsync(h_cands, d_cands, (size_t)cnt * sizeof(ncx::LogitCand), cudaMemcpyDeviceToHost, e.st));
             CK(cudaStreamSynchronize(e.st));
