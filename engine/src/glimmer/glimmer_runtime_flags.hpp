@@ -273,6 +273,7 @@ struct GlimmerRuntimeFlags {
     int tap_pinned_override = -1;             // GLIMMER_TAP_PINNED (-1=auto, 0=off, 1=on)
     bool disable_iq_repack = false;           // GLIMMER_DISABLE_IQ_REPACK
     bool disable_sm86_tiled = false;          // GLIMMER_DISABLE_SM86_TILED
+    int iq_repack_reserve_mib = -1;           // GLIMMER_IQ_REPACK_RESERVE_MIB (-1=auto, VRAM kept free by the R4 headroom repack)
     bool disable_sm86_iq_tiled = false;       // GLIMMER_DISABLE_SM86_IQ_TILED (IQ3_S / IQ3_XXS / IQ2_S in-place tiles)
     bool graph_fork = true;                   // GLIMMER_GRAPH_FORK (sm_86: independent attention projections run concurrently inside CUDA graphs)
     int graph_min_free_mib = -1;              // GLIMMER_GRAPH_MIN_FREE_MIB (-1=auto, free VRAM needed on Windows to capture CUDA graphs)
@@ -408,6 +409,7 @@ struct GlimmerRuntimeFlags {
         f.tap_pinned_override = parse_env_tristate(lookup("GLIMMER_TAP_PINNED"));
         f.disable_iq_repack = parse_env_bool(lookup("GLIMMER_DISABLE_IQ_REPACK"), false);
         f.disable_sm86_tiled = parse_env_bool(lookup("GLIMMER_DISABLE_SM86_TILED"), false);
+        f.iq_repack_reserve_mib = parse_env_int(lookup("GLIMMER_IQ_REPACK_RESERVE_MIB"), 0, 1 << 20, -1);
         f.disable_sm86_iq_tiled = parse_env_bool(lookup("GLIMMER_DISABLE_SM86_IQ_TILED"), false);
         f.graph_fork = parse_env_bool(lookup("GLIMMER_GRAPH_FORK"), true);
         f.graph_min_free_mib = parse_env_int(lookup("GLIMMER_GRAPH_MIN_FREE_MIB"), 0, 1 << 20, -1);

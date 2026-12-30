@@ -4116,7 +4116,8 @@ struct GlimmerEngine::Impl {
                                        ? std::max<size_t>(4096ull << 20, total_b / 10u)
                                        : std::max<size_t>(768ull << 20, total_b / 25u);
 #endif
-            budget[d] = (free_b > reserve) ? (free_b - reserve) : 0u;
+            const size_t keep = (flags.iq_repack_reserve_mib >= 0) ? (static_cast<size_t>(flags.iq_repack_reserve_mib) << 20) : reserve;
+            budget[d] = (free_b > keep) ? (free_b - keep) : 0u;
         }
 
         const bool want_r4_tiled = !flags.disable_sm86_tiled;
