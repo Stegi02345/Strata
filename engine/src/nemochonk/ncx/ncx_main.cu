@@ -728,6 +728,7 @@ struct Engine {
     int ab_mask = std::getenv("NCX_AB") ? std::atoi(std::getenv("NCX_AB")) : 0;
     bool opt(int bit) const { return (opt_mask & bit) && (ab_use || !(ab_mask & bit)); }
     bool ab_use = true;
+    bool kick_test = std::getenv("NCX_KICK_TEST") != nullptr;
     void tab_build_layer(int slot) {
         for (int e = 0; e < NEXP; ++e) {
             const size_t g = (size_t)slot * NEXP + e;
@@ -6081,6 +6082,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             ncx::set_expert_rows(T);
             ncx::launch_expert_pairs(d_tab_all + (size_t)l.moe_slot * NEXP, d_topk_ids, nullptr, P, TOPK, CLAMP, d_e8p, xs, st);
         }
+        if (phase == 1 && kick_test && opt(128)) (void)cudaStreamQuery(st);  // probe: what does one more submission per layer cost?
         if (phase == 1) return;  // request only: the host waits for the ids in phase 3, after the mixer and the shared expert are queued
         if (phase == 4) {  // speculative first half (ov path): the combine is queued as if no expert missed; the host checks the ids in phase 5 and only a layer with a miss repeats it
             ncx::launch_expert_combine(xs.y, d_topk_wts, T, TOPK, d_zroute, st);
@@ -7129,6 +7131,8 @@ void Engine::forward(const int* ids, int T) {
     if (peer) peer->begin_token(T, CLAMP);  // direct mode: the peer card runs the whole step as one graph, handshakes by mailbox
     embed_rows(ids, T);
     nc_embed_to_wide_streams(d_emb, d_streams, T, H, R, st);
+    const bool kick0 = T == 1 && opt(4096);  // Windows: hand the first layers to the idle card at once instead of with the first MoE layer
+    if (kick0) (void)cudaStreamQuery(st);
     int bi = 0;
     static const int dbgp = std::getenv("NCX_DBG_SKIP") ? std::atoi(std::getenv("NCX_DBG_SKIP")) : 0;  // timing probes: 4 = no GDP layers, 8 = no shared experts, 16 = no router/down/up of the routed branch
     static const int wstep_env = std::getenv("NCX_WIDE_STEP") ? std::atoi(std::getenv("NCX_WIDE_STEP")) : -1;
@@ -7574,6 +7578,7 @@ void Engine::forward(const int* ids, int T) {
     };
     const int nl = (int)L.size();
     for (int i = 0; i < nl;) {
+        if (kick0 && (i == 1 || i == 2)) (void)cudaStreamQuery(st);
         if (graphs && layer_graph_ok(L[(size_t)i])) {
             int j = i;
             while (j < nl && layer_graph_ok(L[(size_t)j])) ++j;
