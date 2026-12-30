@@ -400,9 +400,9 @@ public:
         int home = 0, slot = 0, stage = 0;
         bool done = false, ok = false;
     };
-    PPReadPool() {
-        workers.reserve(4);
-        for (int i = 0; i < 4; ++i) workers.emplace_back([this] { run(); });
+    explicit PPReadPool(int n = 4) {
+        workers.reserve((size_t)n);
+        for (int i = 0; i < n; ++i) workers.emplace_back([this] { run(); });
     }
     ~PPReadPool() {
         { std::lock_guard<std::mutex> lock(mu); stopping = true; }
@@ -4426,8 +4426,23 @@ void Engine::setup_experts() {
     }
     const int hot_slots = tier.nhot;
     const int n_seed = std::min(hot_slots, (int)order.size());
+    const double t_seed = now_s();
+#if !defined(STRATA_USE_HIP)
+    // PR 12228: read the experts of the VRAM pool ahead of their copies, not one at a time (NCX_PP_READAHEAD=0: one at a time)
+    const bool seed_parallel = pp_readahead && n_seed > 1;
+    if (seed_parallel) {
+        std::vector<int> seed_slots((size_t)n_seed);
+        for (int s = 0; s < n_seed; ++s) seed_slots[(size_t)s] = s;
+        static const int seed_threads = std::getenv("NCX_SEED_THREADS") ? std::max(1, std::atoi(std::getenv("NCX_SEED_THREADS"))) : Tier::NSTAGE;
+        pp_read_pool.reset(new PPReadPool(seed_threads));
+        fetch_prefill_readahead_gs(order.data(), seed_slots.data(), n_seed, st);
+        pp_read_pool.reset();  // prefill creates its own, smaller pool
+    }
+#else
+    const bool seed_parallel = false;
+#endif
     for (int s = 0; s < n_seed; ++s) {
-        fetch_expert(order[(size_t)s], s);
+        if (!seed_parallel) fetch_expert(order[(size_t)s], s);
         tier.res[(size_t)order[(size_t)s]] = s;
         tier.slot_g[(size_t)s] = order[(size_t)s];
         // P13: rank-ordered seed age so coldest seeded slots are evicted first instead of tying with slot 0 (hottest).
@@ -4440,6 +4455,7 @@ void Engine::setup_experts() {
     if (tier.clock <= (uint64_t)n_seed + 1) tier.clock = (uint64_t)n_seed + 2;
     vlru.rebuild(tier.nhot_active, tier.slot_cap, tier.slot_g, tier.last);
     CK(cudaStreamSynchronize(st));
+    std::fprintf(stderr, "[ncx] seeded %d experts in %.1fs (%s)\n", n_seed, now_s() - t_seed, seed_parallel ? "parallel reads" : "one at a time");
 #if defined(STRATA_USE_HIP)
     if (pool_col_layers_ok > 0) {
         const int n_moe = (int)pack.moe_ids.size();
