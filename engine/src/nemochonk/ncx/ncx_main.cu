@@ -7408,7 +7408,7 @@ void Engine::forward(const int* ids, int T) {
         if (dm) dm_hi = l.moe_slot;  // from here on its table may be flushed and its kernels queued
         if (pred_log && l.ffn == 2) { std::memcpy(pl_prev, pl_h, sizeof(pl_h)); std::memcpy(pl_prevw, pl_hw, sizeof(pl_hw)); pl_have = pl_slot; }
         auto route_topk = [&](cudaStream_t st_cur) {
-            if (l.moe_slot == 0) learn_now = !learn_file.empty() && T <= 8 && !pp_on && !peer && (learn_step++ & 7) == 0;
+            if (l.moe_slot == 0) learn_now = !learn_file.empty() && T <= 8 && !pp_on && !peer && (learn_step++ & (opt(4194304) ? 31 : 7)) == 0;
             if (learn_now) {
                 if (!d_learn) {
                     CK(cudaMalloc(&d_learn, pack.experts.size() * 8)); CK(cudaMemset(d_learn, 0, pack.experts.size() * 8));
