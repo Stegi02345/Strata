@@ -199,6 +199,19 @@ bool cpu_has(const char* what) {
 }
 }  // namespace
 
+#if defined(_WIN32)
+extern "C" __declspec(dllimport) void* __stdcall GetCurrentThread(void);
+extern "C" __declspec(dllimport) size_t __stdcall SetThreadAffinityMask(void*, size_t);
+#endif
+// NCX_CPU_PIN=1: worker i stays on core i; 2: also the host thread on core 0
+static void pin_core(int i) {
+    static const int mode = std::getenv("NCX_CPU_PIN") ? std::atoi(std::getenv("NCX_CPU_PIN")) : 0;
+    if (mode <= 0 || (i == 0 && mode < 2) || i >= (int)std::thread::hardware_concurrency()) return;
+#if defined(_WIN32)
+    if (SetThreadAffinityMask(GetCurrentThread(), (size_t)1 << i) && i == 1) std::fprintf(stderr, "[ncx] CPU experts: threads pinned to cores (mode %d)\n", mode);
+#endif
+}
+
 struct NcxCpuExpertPool::Impl {
     Tables T;
     RowsDotFn dot = rows_dot_scalar;
@@ -466,7 +479,7 @@ NcxCpuExpertPool::NcxCpuExpertPool(int threads, const uint8_t* e8p) : p_(new Imp
     }
     if (const char* s = std::getenv("NCX_CPU_INT8")) set_int8(std::atoi(s) != 0);
     if (const char* s = std::getenv("NCX_CPU_GROUP")) I.group = std::atoi(s) != 0;
-    for (int i = 1; i < I.nthreads; ++i) I.workers.emplace_back([&I, i] { Impl::tid() = std::min(i, 63); I.worker_main(); });
+    for (int i = 1; i < I.nthreads; ++i) I.workers.emplace_back([&I, i] { Impl::tid() = std::min(i, 63); pin_core(i); I.worker_main(); });
 }
 
 NcxCpuExpertPool::~NcxCpuExpertPool() {
@@ -523,6 +536,7 @@ void NcxCpuExpertPool::submit(const NcxCpuExpertJob* jobs, int n) {
     Impl& I = *p_;
     if (I.pending) I.finish();
     if (n <= 0) return;
+    static const bool pinned = (pin_core(0), true); (void)pinned;
     I.t_sub = std::chrono::steady_clock::now();
     if (n > (1 << 20)) {  // keep item indices small; run the head synchronously
         run(jobs, 1 << 20);
