@@ -253,6 +253,7 @@ void set_iq_dedup(bool on);
 void set_iq_once(bool on);
 bool iq_once_codes_ok(int c1, int c2);
 void set_expert_tab_count(int n);
+void launch_route_hist(const int* ids, int row0, int rows, int K, float hl, unsigned long long* hist, cudaStream_t st);
 void prealloc_verify_scratch();
 #if defined(STRATA_USE_HIP)
 void set_gguf_iq_layer_codes(int c1, int c2, const uint8_t* const* colw2_ptrs = nullptr);

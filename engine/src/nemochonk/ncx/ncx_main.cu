@@ -953,6 +953,18 @@ struct Engine {
     void alloc_row_scratch(size_t T);
     int pp_begin(int n_tokens, int tmax, bool allow_super = false);  // returns the chunk size the caller should use for a prefill of n_tokens rows (Tmax when the borrow is not possible / not useful)
     void pp_end();
+    // Pool refill from the prompt (NCX_PP_REFILL=1, default off: measured worse hit rates, the prompt predicts the answer less well than the prior): the prefill counts which experts it routed to; when it ends, the hot slots that must be
+    // copied back anyway take the experts with the best blend of prompt traffic and heat, plus up to refill_swaps cold residents are replaced.
+    bool refill_on = std::getenv("NCX_PP_REFILL") && std::atoi(std::getenv("NCX_PP_REFILL")) != 0;
+    int refill_swaps = std::getenv("NCX_PP_REFILL_SWAPS") ? std::atoi(std::getenv("NCX_PP_REFILL_SWAPS")) : 256;
+    float refill_hl = std::getenv("NCX_PP_REFILL_HL") ? std::max(16.0f, (float)std::atof(std::getenv("NCX_PP_REFILL_HL"))) : 8192.0f;  // half-life in tokens
+    double refill_k0 = std::getenv("NCX_PP_REFILL_K0") ? std::atof(std::getenv("NCX_PP_REFILL_K0")) : 512.0;  // weight of the heat before the prompt, in tokens
+    std::vector<double> rh;                     // [n_experts] decayed routed counts since the last refill
+    unsigned long long* d_rh = nullptr;         // device part (super batches)
+    int rh_rows = 0;                            // rows counted on the device since the last merge
+    void rh_merge_device();
+    void refill_from_prompt(std::vector<int>& r_gs, std::vector<int>& r_slots);
+    void refill_begin_decode();
     void fetch_experts_batch(const int* gs, const int* slots, int count, cudaStream_t cs);
     void fetch_prefill_readahead_gs(const int* gs, const int* slots, int count, cudaStream_t cs);
     bool prefill_super_chunks(const int* ids, const std::vector<SuperChunk>& chunks, bool want_last_logits,
@@ -3524,6 +3536,12 @@ void Engine::setup_experts() {
     tier.miss_heat.assign(total_experts, 0);
     tier.heat.assign(total_experts, 0.f);
     for (size_t i = 0; i < total_experts; ++i) tier.heat[i] = std::min(2.0f, std::max(0.05f, pack.experts[i].p_hit * 25.0f));  // gentle prior [0.05..2.0] so active prompt locality adapts within 2-3 hits
+    if (refill_on && !tier.full && !peer && async_promo) {
+        rh.assign(total_experts, 0.0);
+        CK(cudaMalloc(&d_rh, total_experts * 8));
+        CK(cudaMemset(d_rh, 0, total_experts * 8));
+        std::fprintf(stderr, "[ncx] pool refill from the prompt: on (half-life %.0f tokens, prior weight %.0f, up to %d swaps)\n", refill_hl, refill_k0, refill_swaps);
+    }
     CK(cudaStreamCreateWithFlags(&stc, cudaStreamNonBlocking));
     CK(cudaEventCreateWithFlags(&ev_copy, cudaEventDisableTiming));
     CK(cudaEventCreateWithFlags(&ev_ids, cudaEventDisableTiming));
@@ -4636,6 +4654,124 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
     return T;
 }
 
+void Engine::rh_merge_device() {
+    if (!d_rh || rh_rows <= 0) return;
+    std::vector<unsigned long long> h(rh.size());
+    CK(cudaMemcpy(h.data(), d_rh, h.size() * 8, cudaMemcpyDeviceToHost));
+    const double down = std::exp2(-(double)rh_rows / (double)refill_hl);
+    for (size_t i = 0; i < rh.size(); ++i) rh[i] = rh[i] * down + (double)h[i] * down / 256.0;
+    CK(cudaMemset(d_rh, 0, h.size() * 8));
+    rh_rows = 0;
+}
+
+// r_gs / r_slots: hot slots whose content was overwritten and the experts they held. Rewrites the pairs (same slab size only) and appends swaps. Residency tables are updated here
+// for every pair that changes; the caller copies the slabs. Experts without a RAM home stay where they are, so a refill never causes SSD reads.
+void Engine::refill_from_prompt(std::vector<int>& r_gs, std::vector<int>& r_slots) {
+    const size_t n = tier.heat.size();
+    if (rh.size() != n || n == 0) return;
+    const double t0 = now_s();
+    const size_t nl = n / NEXP;
+    std::vector<double> score(n, 0.0);
+    double neff = 0, cov0 = 0, cov1 = 0, tot = 0;
+    for (size_t m = 0; m < nl; ++m) {
+        double sh = 0, sp = 0;
+        for (size_t e = 0; e < NEXP; ++e) { sh += tier.heat[m * NEXP + e]; sp += rh[m * NEXP + e]; }
+        if (sh <= 0) sh = 1;
+        const double ntok = sp / TOPK, wp = ntok / (ntok + refill_k0);
+        neff = std::max(neff, ntok);
+        const double scale = std::max(sh, std::min(2560.0, sp));  // decode heat settles at 256 tokens x TOPK per layer
+        for (size_t e = 0; e < NEXP; ++e) {
+            const size_t g = m * NEXP + e;
+            const double p = (1.0 - wp) * tier.heat[g] / sh + (sp > 0 ? wp * rh[g] / sp : 0.0);
+            tier.heat[g] = (float)(p * scale);
+            score[g] = p * (double)layer_slot_weight((int)m);
+        }
+    }
+    for (size_t g = 0; g < n; ++g) { tot += rh[g]; if (tier.res[g] >= 0) cov0 += rh[g]; }
+    std::map<uint32_t, std::vector<int>> freed, cand;  // by slab size: indices into r_*, absent experts
+    std::vector<char> pinned(n, 0);
+    for (size_t i = 0; i < r_gs.size(); ++i) {
+        const int g = r_gs[i];
+        const uint32_t b = pack.experts[(size_t)g].bytes;
+        if (tier.slot_cap[(size_t)r_slots[i]] != b || source_home(g) == HOME_PACK) { pinned[(size_t)g] = 1; continue; }
+        freed[b].push_back((int)i);
+    }
+    for (size_t i = 0; i < r_gs.size(); ++i) if (!pinned[(size_t)r_gs[i]]) { tier.res[(size_t)r_gs[i]] = -1; tier.slot_g[(size_t)r_slots[i]] = -1; }
+    for (size_t g = 0; g < n; ++g) if (tier.res[g] < 0 && source_home((int)g) != HOME_PACK) cand[pack.experts[g].bytes].push_back((int)g);
+    int changed = 0, swaps = 0;
+    struct Sw { double gain; int g, s; };
+    std::vector<Sw> sw;
+    for (auto& [b, c] : cand) {
+        std::sort(c.begin(), c.end(), [&](int x, int y) { return score[(size_t)x] != score[(size_t)y] ? score[(size_t)x] > score[(size_t)y] : x < y; });
+        size_t k = 0;
+        auto fi = freed.find(b);
+        std::vector<char> was;
+        if (fi != freed.end()) {
+            std::vector<int> old;
+            for (int i : fi->second) old.push_back(r_gs[(size_t)i]);
+            std::sort(old.begin(), old.end());
+            for (int i : fi->second) {
+                const int g = c[k++];  // the evicted experts are candidates themselves, so there are always enough
+                if (!std::binary_search(old.begin(), old.end(), g)) ++changed;
+                r_gs[(size_t)i] = g;
+                tier.res[(size_t)g] = r_slots[(size_t)i];
+                tier.slot_g[(size_t)r_slots[(size_t)i]] = g;
+            }
+        }
+        if (refill_swaps <= 0) continue;
+        std::vector<int> cold;
+        for (int s = 0; s < tier.nhot_active; ++s) {
+            const int g = tier.slot_g[(size_t)s];
+            if (g >= 0 && tier.slot_cap[(size_t)s] == b && pack.experts[(size_t)g].bytes == b && source_home(g) != HOME_PACK) cold.push_back(s);
+        }
+        std::sort(cold.begin(), cold.end(), [&](int x, int y) { return score[(size_t)tier.slot_g[(size_t)x]] < score[(size_t)tier.slot_g[(size_t)y]]; });
+        for (size_t i = 0; i < cold.size() && k < c.size(); ++i, ++k) {
+            const double a = score[(size_t)c[k]], v = score[(size_t)tier.slot_g[(size_t)cold[i]]];
+            if (a <= v * 1.1) break;
+            sw.push_back({a - v, c[k], cold[i]});
+        }
+    }
+    std::sort(sw.begin(), sw.end(), [](const Sw& x, const Sw& y) { return x.gain != y.gain ? x.gain > y.gain : x.g < y.g; });
+    for (const Sw& w : sw) {
+        // worth a copy (~0.3 ms) only when the expert is expected to be used often in the next few hundred tokens
+        if (swaps >= refill_swaps || w.gain * TOPK * 256.0 < 1.0) break;
+        const int gv = tier.slot_g[(size_t)w.s];
+        size_t at = r_slots.size();
+        tier.res[(size_t)gv] = -1;
+        tier.res[(size_t)w.g] = w.s;
+        tier.slot_g[(size_t)w.s] = w.g;
+        for (size_t i = 0; i < r_slots.size(); ++i) if (r_slots[i] == w.s) at = i;
+        if (at < r_slots.size()) r_gs[at] = w.g;
+        else { r_gs.push_back(w.g); r_slots.push_back(w.s); }
+        ++swaps;
+    }
+    for (size_t g = 0; g < n; ++g) if (tier.res[g] >= 0) cov1 += rh[g];
+    std::fill(rh.begin(), rh.end(), 0.0);
+    std::fprintf(stderr, "[refill] prompt weight %.0f tokens: %d restored slots changed, %d swaps, resident share of the prompt traffic %.3f -> %.3f, %.1f ms host\n",
+                 neff, changed, swaps, tot > 0 ? cov0 / tot : 0.0, tot > 0 ? cov1 / tot : 0.0, 1e3 * (now_s() - t0));
+}
+
+// a prompt too short for the borrowed pool: nothing was evicted, only the swaps apply
+void Engine::refill_begin_decode() {
+    double s = 0;
+    for (int e = 0; e < NEXP; ++e) s += rh[(size_t)e];
+    if (s < 64.0 * TOPK) return;  // keeps collecting: a few prompt rows say little, and a tail of <= 8 rows is no decode start
+    CK(cudaStreamSynchronize(st));
+    CK(cudaStreamSynchronize(stc));
+    std::fill(promo_pending.begin(), promo_pending.end(), 0);
+    std::vector<int> r_gs, r_slots;
+    refill_from_prompt(r_gs, r_slots);
+    if (r_gs.empty()) return;
+    const size_t fb = tier.fetch_bytes;
+    fetch_experts_batch(r_gs.data(), r_slots.data(), (int)r_gs.size(), stc);
+    tier.fetch_bytes = fb;
+    std::fill(tab_dirty.begin(), tab_dirty.end(), 1);
+    CK(cudaEventRecord(ev_copy, stc));
+    CK(cudaStreamWaitEvent(st, ev_copy, 0));
+    vlru.rebuild(tier.nhot_active, tier.slot_cap, tier.slot_g, tier.last);
+    if (sm120_overlap_on) sm120_overlap_dirty = true;
+}
+
 // give the slots back: untouched lent slots are reused directly (zero PCIe copy!); clobbered ones are batch-restored
 void Engine::pp_end() {
     if (!pp_on) return;
@@ -4701,6 +4837,10 @@ void Engine::pp_end() {
         tier.res[(size_t)v.g] = v.slot;
         tier.slot_g[(size_t)v.slot] = v.g;
         tier.last[(size_t)v.slot] = v.last;
+    }
+    if (refill_on && !rh.empty()) {
+        rh_merge_device();
+        refill_from_prompt(r_gs, r_slots);
     }
     std::fill(tab_dirty.begin(), tab_dirty.end(), 1);
     std::fill(promo_pending.begin(), promo_pending.end(), 0);
@@ -5035,6 +5175,12 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
         }
         if (did_mir) end_dsa_mirror(l);
         if (l.mixer == 1) ++gdp_idx;
+        if (d_rh) {  // short half-life: only the last 32 half-lives of the latest batch matter (and the fixed-point weights stay in range)
+            const bool tail = refill_hl < 4096.0f;
+            const int skip = tail ? std::max(0, M_tot - (int)(32.0f * refill_hl)) : 0;
+            if (tail) CK(cudaMemsetAsync(d_rh + (size_t)l.moe_slot * NEXP, 0, (size_t)NEXP * 8, st));
+            ncx::launch_route_hist(d_lm_ids + (size_t)skip * TOPK, tail ? 0 : rh_rows, M_tot - skip, TOPK, refill_hl, d_rh + (size_t)l.moe_slot * NEXP, st);
+        }
         pmark("super_mix");
         // B2 = routed experts: resident first, then each off-card staging group ONCE across all S chunks!
 #if defined(STRATA_USE_HIP)
@@ -5127,6 +5273,7 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
         logits(last_c.len - 1, 1);
     }
     pos += M_tot;
+    if (d_rh) rh_rows = refill_hl < 4096.0f ? std::min(M_tot, (int)(32.0f * refill_hl)) : rh_rows + M_tot;
     if (n_stg > 0) pp_super_had_prev = true;
     CK(cudaGetLastError());
     return true;
@@ -5610,6 +5757,10 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         v.push_back(p);
     }
     if (T > 1 && T <= 8) { w_pairs += P; w_uniq += (long)pp.touched.size(); }
+    if (!decode_like && !rh.empty()) {  // prefill batch: uniform weight inside the batch
+        const double down = std::exp2(-(double)T / (double)refill_hl);
+        for (int e = 0; e < NEXP; ++e) { double& r = rh[(size_t)(base_g + e)]; r = r * down + (double)by_e[(size_t)e].size(); }
+    }
     if (decode_like && (pool_heat || async_promo)) {
         if (l.moe_slot == 0) {
             heat_rows += T;
@@ -5999,6 +6150,10 @@ void Engine::reset() {
         for (size_t i = 0; i < tier.heat.size(); ++i)
             tier.heat[i] = std::min(2.0f, std::max(0.05f, pack.experts[i].p_hit * 25.0f));
         heat_rows = 0;
+    }
+    if (!rh.empty()) {
+        std::fill(rh.begin(), rh.end(), 0.0);
+        if (rh_rows > 0) { CK(cudaMemset(d_rh, 0, rh.size() * 8)); rh_rows = 0; }
     }
     for (auto& l : L) {
         if (l.mixer == 1) {
@@ -6452,6 +6607,7 @@ void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
 }
 
 void Engine::forward(const int* ids, int T) {
+    if (T <= 8 && !pp_on && !rh.empty()) refill_begin_decode();
     if (pp_on && T <= 8) pp_end();  // decode steps / verify windows run on the captured graphs of the small scratch
     if (T <= 8 && (d_tmp_kv_k || d_tmp_kv_ik)) {
         CK(cudaStreamSynchronize(st));

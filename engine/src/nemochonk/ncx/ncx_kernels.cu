@@ -949,6 +949,16 @@ void set_iq_dedup(bool on) { iqexp::g_iq_dedup_default = on ? 1 : 0; }
 void set_iq_once(bool on) { iqexp::g_iq_once = on ? 1 : 0; }
 bool iq_once_codes_ok(int c1, int c2) { return iqexp::iq_once_code(c1) && iqexp::iq_once_code(c2); }
 void set_expert_tab_count(int n) { iqexp::g_iq_tab_experts = n; }
+// Routed-expert histogram of a prefill batch: fixed-point weights that grow with the row, so a later row counts more (half-life hl rows); integer sums = order-free
+__global__ void k_route_hist(const int* __restrict__ ids, int row0, int rows, int K, float hl, unsigned long long* __restrict__ hist) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * K) return;
+    const int row = i / K;
+    atomicAdd(&hist[ids[i]], (unsigned long long)(256.0f * exp2f((float)(row0 + row) / hl)));
+}
+void launch_route_hist(const int* ids, int row0, int rows, int K, float hl, unsigned long long* hist, cudaStream_t st) {
+    k_route_hist<<<(rows * K + 255) / 256, 256, 0, st>>>(ids, row0, rows, K, hl, hist);
+}
 void prealloc_verify_scratch() { (void)iqexp::ensure_vbuf(); }
 #endif
 
