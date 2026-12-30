@@ -345,7 +345,11 @@ struct NcxCpuExpertPool::Impl {
         } else {
             const int k = it - n1;
             const int u = k / i2, b = k % i2;
-            for (unsigned w = 0; p1_left[u].load(std::memory_order_acquire) != 0;) wait_backoff(w);
+            if (p1_left[u].load(std::memory_order_acquire) != 0) {
+                const double a = trace ? us_now() : 0;
+                for (unsigned w = 0; p1_left[u].load(std::memory_order_acquire) != 0;) wait_backoff(w);
+                if (trace) { const double d = us_now() - a; tr[tid()].wt += d; tr[tid()].b2 -= d; }
+            }
             w2_rows(u, b * P2_BLK * m2, P2_BLK * m2);
         }
     }
@@ -357,8 +361,15 @@ struct NcxCpuExpertPool::Impl {
         for (;;) {
             const int64_t v = ctr.fetch_sub(1, std::memory_order_acq_rel);
             if (v <= 0) return;
-            do_item(total_items - (int)v);  // claim order = item order (phase-1 items first)
-            if (done.load(std::memory_order_relaxed) == total_items - 1) t_done = std::chrono::steady_clock::now();  // only the last item can see this
+            const int it = total_items - (int)v;  // claim order = item order (phase-1 items first)
+            if (trace) {
+                Tr& t = tr[tid()];
+                const double a = us_now();
+                if (!t.items++) t.first = a;
+                do_item(it);
+                t.last = us_now();
+                (it < nu * i1 ? t.b1 : t.b2) += t.last - a;
+            } else do_item(it);
             done.fetch_add(1, std::memory_order_release);
         }
     }
@@ -390,10 +401,54 @@ struct NcxCpuExpertPool::Impl {
     }
 
     std::chrono::steady_clock::time_point t_sub{}, t_done{};
+    // NCX_CPU_TRACE=1: where the time of a batch goes (diagnostics)
+    bool trace = std::getenv("NCX_CPU_TRACE") != nullptr;
+    struct alignas(64) Tr { double first = 0, last = 0, b1 = 0, b2 = 0, wt = 0; int items = 0; };
+    Tr tr[64];
+    double tr_open = 0, tr_join = 0;
+    struct Agg { long n = 0; double open = 0, start = 0, startmax = 0, thr = 0, b1 = 0, b2 = 0, wt = 0, join = 0, end = 0, tail = 0; } ag[5];
+    long tr_all = 0;
+    static double us_now() { return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+    static int& tid() { static thread_local int t = 0; return t; }
+    struct Cod { long n = 0; double b1 = 0, b2 = 0; std::vector<float> v; } cod[64][64];
+    double mhz = 0; long mhz_n = 0;
+    static double pct(std::vector<float> v, double q) { std::sort(v.begin(), v.end()); return v[(size_t)(q * (v.size() - 1))]; }
+    static double clock_mhz() {  // 3 cycles per dependent multiply
+        const double a = us_now(); uint64_t x = (uint64_t)a | 1;
+        for (int i = 0; i < 2000; ++i) x *= x | 5;
+        static volatile uint64_t sink; sink = x;
+        return 6000.0 / (us_now() - a);
+    }
+    void trace_done(double t0) {
+        if (nu == 1) { Cod& q = cod[jobs[0].c1 & 63][jobs[0].c2 & 63]; ++q.n; for (int i = 0; i < nthreads; ++i) { q.b1 += tr[i].b1; q.b2 += tr[i].b2; } double w = 0; for (int i = 0; i < nthreads; ++i) w += tr[i].b2; q.v.push_back((float)w); }
+        if ((tr_all & 15) == 0) { mhz += clock_mhz(); ++mhz_n; }
+        Agg& a = ag[std::min(4, nu)];
+        double end = 0, first_end = 1e30, smax = 0; int th = 0;
+        for (int i = 0; i < nthreads; ++i) if (tr[i].items) {
+            ++th; end = std::max(end, tr[i].last); first_end = std::min(first_end, tr[i].last);
+            if (i) { a.start += (tr[i].first - t0); smax = std::max(smax, tr[i].first - t0); }
+            a.b1 += tr[i].b1; a.b2 += tr[i].b2; a.wt += tr[i].wt;
+        }
+        a.thr += th; a.startmax += smax; a.open += tr_open - t0; a.join += tr_join - t0; a.end += end - t0; a.tail += end - first_end; ++a.n;
+        if (++tr_all % 2000 == 0) for (int i = 1; i < 5; ++i) if (ag[i].n) {
+            const Agg& g = ag[i]; const double k = 1.0 / g.n;
+            std::fprintf(stderr, "[cpu-trace] %d: n %ld open %.0f | worker start avg %.0f last %.0f | threads %.1f | host joins %.0f | done %.0f, first idle %.0f before | core-us W1 %.0f W2 %.0f barrier %.0f\n",
+                i, g.n, g.open * k, g.start / std::max(1.0, g.thr - g.n), g.startmax * k, g.thr * k, g.join * k, g.end * k, g.tail * k, g.b1 * k, g.b2 * k, g.wt * k);
+        }
+        if (tr_all % 2000 == 0) {
+            std::fprintf(stderr, "[cpu-trace] host core %.0f MHz\n", mhz / mhz_n);
+            for (int a1 = 0; a1 < 64; ++a1) for (int a2 = 0; a2 < 64; ++a2) if (cod[a1][a2].n)
+                std::fprintf(stderr, "[cpu-codec] %d/%d n %ld core-us W1 %.0f W2 %.0f  W2 p10 %.0f median %.0f p90 %.0f max %.0f\n", a1, a2, cod[a1][a2].n, cod[a1][a2].b1 / cod[a1][a2].n, cod[a1][a2].b2 / cod[a1][a2].n,
+                    pct(cod[a1][a2].v, .1), pct(cod[a1][a2].v, .5), pct(cod[a1][a2].v, .9), pct(cod[a1][a2].v, 1));
+        }
+    }
     bool pending = false;  // a submitted batch not yet waited for
     void finish() {
+        if (trace) tr_join = us_now();
         work();
         for (unsigned w = 0; done.load(std::memory_order_acquire) != total_items;) wait_backoff(w);
+        t_done = std::chrono::steady_clock::now();
+        if (trace) trace_done(std::chrono::duration<double, std::micro>(t_sub.time_since_epoch()).count());
         ctr.store(CLOSED, std::memory_order_relaxed);
         pending = false;
     }
@@ -411,7 +466,7 @@ NcxCpuExpertPool::NcxCpuExpertPool(int threads, const uint8_t* e8p) : p_(new Imp
     }
     if (const char* s = std::getenv("NCX_CPU_INT8")) set_int8(std::atoi(s) != 0);
     if (const char* s = std::getenv("NCX_CPU_GROUP")) I.group = std::atoi(s) != 0;
-    for (int i = 1; i < I.nthreads; ++i) I.workers.emplace_back([&I] { I.worker_main(); });
+    for (int i = 1; i < I.nthreads; ++i) I.workers.emplace_back([&I, i] { Impl::tid() = std::min(i, 63); I.worker_main(); });
 }
 
 NcxCpuExpertPool::~NcxCpuExpertPool() {
@@ -572,6 +627,7 @@ void NcxCpuExpertPool::submit(const NcxCpuExpertJob* jobs, int n) {
     }
 #endif
     I.done.store(0, std::memory_order_relaxed);
+    if (I.trace) { for (auto& t : I.tr) t = {}; I.tr_open = Impl::us_now(); }
     I.total_items = total;
     I.pending = true;
     I.ctr.store(total, std::memory_order_release);  // open
