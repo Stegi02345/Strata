@@ -719,6 +719,14 @@ struct Engine {
     bool early_on = std::getenv("NCX_EARLY") == nullptr || std::atoi(std::getenv("NCX_EARLY")) != 0;
 #endif
     bool miss_stc = std::getenv("NCX_MISS_STC") == nullptr || std::atoi(std::getenv("NCX_MISS_STC")) != 0;  // sp-moe: miss copies of the early path go to the copy stream
+    // NCX_OPT (bit mask, default all): 2 = the last CPU thread opens the gate, 4 = table changes as kernel arguments, 8 = background copies after the queueing, 16 = victim search per size class,
+    // 32 = of two or more missing experts, the first one that is promoted anyway (pinned home) runs on the card
+    // 1048576 = Ampere kernels of the DSA layers, the stream norm before the mixer and the GDP step (ncx_dsa_sm86.cuh)
+    // NCX_AB=<mask>: the bits (1 = NCX_AHEAD) that alternate on / off inside one run (measurement only)
+    int opt_mask = std::getenv("NCX_OPT") ? std::atoi(std::getenv("NCX_OPT")) : ~256;  // 256 (doorman) was measured slower: off
+    int ab_mask = std::getenv("NCX_AB") ? std::atoi(std::getenv("NCX_AB")) : 0;
+    bool opt(int bit) const { return (opt_mask & bit) && (ab_use || !(ab_mask & bit)); }
+    bool ab_use = true;
     void tab_build_layer(int slot) {
         for (int e = 0; e < NEXP; ++e) {
             const size_t g = (size_t)slot * NEXP + e;
@@ -2087,6 +2095,29 @@ struct Engine {
 
     bool load(const std::string& path, int ctx, int tmax);
     void setup_experts();
+    // NCX_AB=1 (measurement only): the switch under test on / off in turns of 16 tokens inside one run, time per token of both halves
+    bool ab_on = std::getenv("NCX_AB") != nullptr;
+    double ab_last = 0, ab_sum[2] = {}, ab_blk = 0, ab_d = 0, ab_d2 = 0, ab_prev = 0; long ab_n = 0, ab_pairs = 0;
+    void ab_step(int T) {
+        const double t = now_s();
+        if (T != 1) { ab_last = 0; ab_n = 0; ab_blk = 0; ab_use = true; return; }
+        if (ab_last > 0) {
+            const long i = ab_n++;
+            static FILE* const af = std::getenv("NCX_AB_LOG") ? std::fopen(std::getenv("NCX_AB_LOG"), "w") : nullptr;  // per token: mode, position in the turn, ms, CPU batches, CPU experts, background copies
+            if (af) { std::fprintf(af, "%d %ld %.4f %ld %ld %ld\n", (int)ab_use, i % 16, (t - ab_last) * 1e3, ab_bat - ab_b0, (long)tier.cpu_expert_calls - ab_e0, (long)(tier.fetch_bytes >> 10) - ab_f0); if (i % 64 == 0) std::fflush(af); }
+            if (i % 16 > 0) ab_blk += (t - ab_last) * 1e3;  // the first token after a switch does not count
+            if (i % 16 == 15) {
+                const double ms = ab_blk / 15.0; ab_blk = 0;
+                if (ab_use) ab_prev = ms;
+                else if (ab_prev > 0) { ab_sum[1] += ab_prev; ab_sum[0] += ms; const double d = ms - ab_prev; ab_d += d; ab_d2 += d * d; ++ab_pairs;
+                    if (ab_pairs % 8 == 0) { const double m = ab_d / ab_pairs, sd = std::sqrt(std::max(0.0, ab_d2 / ab_pairs - m * m) / ab_pairs);
+                        std::fprintf(stderr, "[ab] %ld pairs: off %.3f ms, on %.3f ms per token, saved %.3f +- %.3f ms\n", ab_pairs, ab_sum[0] / ab_pairs, ab_sum[1] / ab_pairs, m, sd); } }
+                ab_use = !ab_use;
+            }
+        }
+        ab_last = t; ab_b0 = ab_bat; ab_e0 = (long)tier.cpu_expert_calls; ab_f0 = (long)(tier.fetch_bytes >> 10);
+    }
+    long ab_bat = 0, ab_b0 = 0, ab_e0 = 0, ab_f0 = 0;
     void run_moe_pool(Layer& l, int T, int phase = 0);  // phase 0: all at once; 1: request the router ids, 3: classify + start the copies, 2: finish (decode copy overlap)
     bool ensure_stage();
     void fetch_expert(int g, int slot, cudaStream_t s = nullptr);
@@ -6125,6 +6156,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             ++tier.misses;
         }
         cpool->submit(cjobs.data(), (int)cjobs.size());
+        ++ab_bat;
     }
     if (phase == 3 && decode_like) {
         kcopy = kcopy_opt && !cpool;
@@ -6959,6 +6991,7 @@ void Engine::forward(const int* ids, int T) {
         for (char d : tab_dirty) if (d) { need_refresh = true; break; }
         if (need_refresh) refresh_sm120_overlap_tables();
     }
+    if (ab_on) ab_step(T);
     auto run_layer = [&](Layer& l) {
         if (pred_log && l.ffn == 2) { std::memcpy(pl_prev, pl_h, sizeof(pl_h)); std::memcpy(pl_prevw, pl_hw, sizeof(pl_hw)); pl_have = pl_slot; }
         auto route_topk = [&](cudaStream_t st_cur) {
