@@ -5947,6 +5947,19 @@ bool glimmer_gemv_ffn_swiglu_to_q8_1(int qtype_gate, const void* W_gate,
     return cudaGetLastError() == cudaSuccess;
 }
 
+bool glimmer_gemv_ffn_up_q8_1(int qtype_up, const void* W_up, const void* X_q8_1, const float* Y_gate,
+                              void* Y_q8_1_out, int K, int N, int T, cudaStream_t stream) {
+    if (!W_up || !X_q8_1 || !Y_gate || !Y_q8_1_out || K <= 0 || N <= 0 || T <= 0 || (N & 31) != 0) return false;
+    if (glimmer_qtype_row_bytes(qtype_up, K) == 0 || qtype_up == 0 || qtype_up == 1 || qtype_up == 30) return false;
+    NcQuantType qtu = NcQuantType::UNKNOWN;
+    if (!nc_qtype_from_gguf(static_cast<uint32_t>(qtype_up), qtu)) return false;
+    const auto* wu = static_cast<const uint8_t*>(W_up);
+    const auto* x  = static_cast<const strata::glimmer::tc16::Q81Block*>(X_q8_1);
+    auto* yq = static_cast<strata::glimmer::tc16::Q81Block*>(Y_q8_1_out);
+    GLIMMER_Q81_DISPATCH(qtu, strata::nemochonk::detail::launch_glimmer_ffn_up_q81_t<kQT>(wu, x, Y_gate, yq, T, N, K, stream));
+    return cudaGetLastError() == cudaSuccess;
+}
+
 bool glimmer_gemv_pair_q8_1(int qtype, const void* W0, const void* W1,
                             const void* X_q8_1, float* Y0_f32, float* Y1_f32,
                             int K, int N0, int N1, int T, cudaStream_t stream) {

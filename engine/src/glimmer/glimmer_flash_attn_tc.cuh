@@ -152,6 +152,20 @@ __device__ __forceinline__ void mma_f16_acc16_m16n8k16(
 
 #endif // GLIMMER_FATC_SM80
 
+// int8x4 -> 2 x half2 scaled by sc, bit-identical to pack_h2(float(q) * sc): the FP16 pattern 0x6400 | (q ^ 0x80) is 1152 + q,
+// so q is exact after the subtraction and the product rounds once.
+__device__ __forceinline__ void decode_i8x4_h2x2(uint32_t raw, __half2 sc, uint32_t& w01, uint32_t& w23) {
+    constexpr uint32_t kBias = 0x64806480u;
+    const __half2 bias = *reinterpret_cast<const __half2*>(&kBias);
+    const uint32_t u = raw ^ 0x80808080u;
+    const uint32_t p01 = __byte_perm(u, 0x64006400u, 0x5150u);
+    const uint32_t p23 = __byte_perm(u, 0x64006400u, 0x5352u);
+    const __half2 f01 = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&p01), bias), sc);
+    const __half2 f23 = __hmul2(__hsub2(*reinterpret_cast<const __half2*>(&p23), bias), sc);
+    w01 = *reinterpret_cast<const uint32_t*>(&f01);
+    w23 = *reinterpret_cast<const uint32_t*>(&f23);
+}
+
 // Decode 16 elements of one KV row (piece in 0..7) from Q8_0 / Q4_1 / NvFp4 into 2 x uint4 (16 FP16).
 template <int KV_FMT>
 __device__ __forceinline__ void decode_kv_piece16_to_h16(
@@ -162,6 +176,15 @@ __device__ __forceinline__ void decode_kv_piece16_to_h16(
         const int stride = kv8_stride(n_kv);
         const uint8_t* cell = cache_ptr + static_cast<size_t>(slot) * static_cast<size_t>(stride);
         const uint4 raw = __ldcs(reinterpret_cast<const uint4*>(cell + kvh * kHeadDim) + piece);
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 860)
+        const __half sc1 = __ldg(reinterpret_cast<const __half*>(cell + nv) + kvh * 4 + (piece >> 1));
+        const __half2 sc = __halves2half2(sc1, sc1);
+        uint32_t w[8];
+        decode_i8x4_h2x2(raw.x, sc, w[0], w[1]);
+        decode_i8x4_h2x2(raw.y, sc, w[2], w[3]);
+        decode_i8x4_h2x2(raw.z, sc, w[4], w[5]);
+        decode_i8x4_h2x2(raw.w, sc, w[6], w[7]);
+#else
         const float sc = __half2float(__ldg(reinterpret_cast<const __half*>(cell + nv) + kvh * 4 + (piece >> 1)));
         const uint32_t u[4] = {raw.x, raw.y, raw.z, raw.w};
         uint32_t w[8];
@@ -172,6 +195,7 @@ __device__ __forceinline__ void decode_kv_piece16_to_h16(
             w[2 * i + 1] = pack_h2(static_cast<float>(static_cast<int8_t>((u[i] >> 16) & 0xFFu)) * sc,
                                    static_cast<float>(static_cast<int8_t>((u[i] >> 24) & 0xFFu)) * sc);
         }
+#endif
         out_lo8 = make_uint4(w[0], w[1], w[2], w[3]);
         out_hi8 = make_uint4(w[4], w[5], w[6], w[7]);
     } else if constexpr (KV_FMT == kKvQ4_1) {

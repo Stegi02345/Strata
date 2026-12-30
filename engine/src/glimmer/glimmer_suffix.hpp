@@ -907,8 +907,7 @@ struct SuffixProposal {
 
     bool has_draft() const noexcept { return width >= 2 && static_cast<int>(ids.size()) == width; }
     bool can_wide24() const noexcept {
-        return (matched_ctx_len >= 4 && cont_len >= 14) ||
-               ((from_cursor || matched_ctx_len >= 5) && cont_len >= 12);
+        return (matched_ctx_len >= 4 || from_cursor) && cont_len >= 16; // W=16 already carries 15 tokens
     }
     bool can_wide32() const noexcept {
         return (matched_ctx_len >= 4 && cont_len >= 20) ||
@@ -935,8 +934,7 @@ struct SuffixPeekResult {
         return draft_len >= 1 && static_cast<int>(draft_tokens.size()) == draft_len;
     }
     bool can_wide24() const noexcept {
-        return (matched_ctx_len >= 4 && draft_len >= 14) ||
-               ((from_cursor || matched_ctx_len >= 5) && draft_len >= 12);
+        return (matched_ctx_len >= 4 || from_cursor) && draft_len >= 16; // W=16 already carries 15 tokens
     }
     bool can_wide32() const noexcept {
         return (matched_ctx_len >= 4 && draft_len >= 20) ||

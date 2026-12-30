@@ -4953,16 +4953,32 @@ __device__ __forceinline__ void block_extract_top64(
     if (aligned4) {
         const int n4 = vocab >> 2;
         const float4* lr4 = reinterpret_cast<const float4*>(lr);
-        for (int base = 0; base < n4; base += 256) {
-            const int i4 = base + tid;
-            const float4 v4 = (i4 < n4)
-                ? __ldg(lr4 + i4)
-                : make_float4(-INFINITY, -INFINITY, -INFINITY, -INFINITY);
-            const int id0 = i4 << 2;
-            feed_val(v4.x, id0);
-            feed_val(v4.y, id0 + 1);
-            feed_val(v4.z, id0 + 2);
-            feed_val(v4.w, id0 + 3);
+        // Load a group of float4 per thread at once and look closer only if one of them can still enter the list.
+        // The list is a total order (score, then id), so skipping values below thresh does not change the result.
+        constexpr int kGroup = 8;
+        for (int base = 0; base < n4; base += 256 * kGroup) {
+            float hi = -INFINITY;
+#pragma unroll
+            for (int g = 0; g < kGroup; ++g) {
+                const int i4 = base + g * 256 + tid;
+                if (i4 < n4) {
+                    const float4 v4 = __ldg(lr4 + i4);
+                    hi = fmaxf(hi, fmaxf(fmaxf(v4.x, v4.y), fmaxf(v4.z, v4.w))); // fmaxf ignores NaN like feed_val does
+                }
+            }
+            if (__ballot_sync(0xffffffffu, hi >= thresh) == 0u) continue;
+#pragma unroll 1
+            for (int g = 0; g < kGroup; ++g) {
+                const int i4 = base + g * 256 + tid;
+                const float4 v4 = (i4 < n4)
+                    ? __ldg(lr4 + i4)
+                    : make_float4(-INFINITY, -INFINITY, -INFINITY, -INFINITY);
+                const int id0 = i4 << 2;
+                feed_val(v4.x, id0);
+                feed_val(v4.y, id0 + 1);
+                feed_val(v4.z, id0 + 2);
+                feed_val(v4.w, id0 + 3);
+            }
         }
     } else {
         for (int base = 0; base < vocab; base += 256) {
@@ -8431,6 +8447,7 @@ __global__ void __launch_bounds__(kBlock) k_residual_rmsnorm_q8_1_vec4(
     __shared__ float warp_sum_b[kWarps];
     __shared__ float warp_sum_r[kWarps];
     float4 reg[kMaxV4];
+    float4 reg_r[kMaxV4], reg_pw[kMaxV4], reg_nw[kMaxV4]; // loaded up front, so the kernel waits for memory once
 
     pdl::wait();
     pdl::trigger();
@@ -8442,6 +8459,9 @@ __global__ void __launch_bounds__(kBlock) k_residual_rmsnorm_q8_1_vec4(
         const int idx = tid + k * kBlock;
         if (idx < n4) {
             const float4 b = pdl::ld_act(br4 + idx);
+            reg_r[k] = pdl::ld_act(rr4 + idx);
+            reg_pw[k] = __ldg(pw4 + idx);
+            reg_nw[k] = __ldg(nw4 + idx);
             reg[k] = b;
             bsum = fmaf(b.x, b.x, fmaf(b.y, b.y, fmaf(b.z, b.z, fmaf(b.w, b.w, bsum))));
         }
@@ -8466,8 +8486,8 @@ __global__ void __launch_bounds__(kBlock) k_residual_rmsnorm_q8_1_vec4(
     for (int k = 0; k < kMaxV4; ++k) {
         const int idx = tid + k * kBlock;
         if (idx < n4) {
-            const float4 r = pdl::ld_act(rr4 + idx);
-            const float4 pw = __ldg(pw4 + idx);
+            const float4 r = reg_r[k];
+            const float4 pw = reg_pw[k];
             const float4 b = reg[k];
             const float4 u = make_float4(fmaf(b.x * binv, pw.x, r.x),
                                          fmaf(b.y * binv, pw.y, r.y),
@@ -8497,7 +8517,7 @@ __global__ void __launch_bounds__(kBlock) k_residual_rmsnorm_q8_1_vec4(
     for (int k = 0; k < kMaxV4; ++k) {
         const int idx = tid + k * kBlock;
         if (idx < n4) {
-            const float4 nw = __ldg(nw4 + idx);
+            const float4 nw = reg_nw[k];
             const float4 u = reg[k];
             const float4 v = make_float4(u.x * rinv * nw.x, u.y * rinv * nw.y,
                                          u.z * rinv * nw.z, u.w * rinv * nw.w);
