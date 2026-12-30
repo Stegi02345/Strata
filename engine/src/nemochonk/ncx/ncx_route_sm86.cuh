@@ -237,6 +237,8 @@ __device__ __forceinline__ void mix_body(const float* __restrict__ y, const floa
 
 __global__ void __launch_bounds__(256) k_mix(const float* __restrict__ y, const float* __restrict__ wts, const float* __restrict__ src, const int* __restrict__ pidx, int n,
                                              const __nv_bfloat16* __restrict__ nw, __nv_bfloat16* __restrict__ out, float eps) { mix_body(y, wts, src, pidx, n, nw, out, eps); }
+__global__ void __launch_bounds__(256) k_mix_dyn(const float* __restrict__ y, const float* __restrict__ wts, const float* __restrict__ src, const int* __restrict__ pidx, const volatile int* n,
+                                                 const __nv_bfloat16* __restrict__ nw, __nv_bfloat16* __restrict__ out, float eps) { mix_body(y, wts, src, pidx, *n, nw, out, eps); }
 
 // k_bf16_gemv_m1 (3072 x 768) + k_wide_write_v4 with the shared expert as second update
 template <int RB>
@@ -300,6 +302,9 @@ void launch_route_mixup_sm86(const float* y, const float* wts, const float* cpu_
 bool route_tail_sm86_ok(int H, int L, int K) { return H == 3072 && L == 768 && K == 10 && gin86::is_ampere(); }
 void launch_route_mix_sm86(const float* y, const float* wts, const float* cpu_rows, const int* cpu_idx, int n, const __nv_bfloat16* norm_w, __nv_bfloat16* out, float eps, cudaStream_t st) {
     route86::k_mix<<<1, 256, 0, st>>>(y, wts, cpu_rows, cpu_idx, n, norm_w, out, eps);
+}
+void launch_route_mix_dyn_sm86(const float* y, const float* wts, const float* cpu_rows, const int* cpu_idx, const void* n, const __nv_bfloat16* norm_w, __nv_bfloat16* out, float eps, cudaStream_t st) {
+    route86::k_mix_dyn<<<1, 256, 0, st>>>(y, wts, cpu_rows, cpu_idx, (const volatile int*)n, norm_w, out, eps);
 }
 void launch_route_up_sm86(const __nv_bfloat16* zn, const __nv_bfloat16* up, const __nv_bfloat16* add, const float* wp, const float* rp, float* streams, cudaStream_t st, const int8_t* up_q) {
     if (up_q) latq8::k_up<16><<<3072 / 16, 512, 0, st>>>(zn, up_q, add, wp, rp, streams);

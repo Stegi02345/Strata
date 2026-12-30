@@ -2300,8 +2300,12 @@ struct Engine {
     DmEnt dm_q[32]; int dm_head = 0, dm_tail = 0;
     const DmEnt* dm_cur = nullptr;      // the layer that is being served
     int dm_lo = 1, dm_hi = 0;           // MoE layers whose kernels are queued but not served: their experts must not be evicted
+    uint32_t* dm_cf = nullptr; uint32_t* dm_ch = nullptr; uint32_t dm_cseq = 0;  // copy number: device word, pinned ring behind it
     const bool mixup_on = std::getenv("NCX_MIXUP") != nullptr;  // brought nothing
     int mixup = 0, mixup_n = 0;         // routed tail: 1 = wait + mix + up, 2 = mix + up in one launch; rows of the CPU
+    int dm_open = 0;                    // MoE layers queued since the last hand-over to the card
+    int dm_group = std::getenv("NCX_DM_GROUP") ? std::min(14, std::max(0, std::atoi(std::getenv("NCX_DM_GROUP")))) : 0;  // MoE layers per hand-over (with NCX_OPT 256), 0 = the old way
+    bool dm_fused = false;              // this layer: gate + optional expert in one launch
     int dm_window = std::getenv("NCX_DM_AHEAD") ? std::max(1, std::atoi(std::getenv("NCX_DM_AHEAD"))) : 1;
     long dm_n = 0;
     bool dm_ready() const { return dm_head != dm_tail && *(const volatile uint32_t*)fs_host == dm_q[dm_head & 31].ids_seq; }
@@ -2309,7 +2313,7 @@ struct Engine {
         const DmEnt e = dm_q[dm_head & 31];
         dm_cur = &e; dm_lo = e.l->moe_slot + 1;
         run_moe_pool(*e.l, 1, 3);
-        if (pp.cjobs.empty()) { std::atomic_thread_fence(std::memory_order_release); *(volatile int*)(fs_host + 32) = 0; std::atomic_thread_fence(std::memory_order_seq_cst); *(volatile uint32_t*)(fs_host + 16) = e.gate_seq; }
+        if (pp.cjobs.empty()) { std::atomic_thread_fence(std::memory_order_release); *(volatile int*)(fs_host + 32) = 0; *(volatile unsigned long long*)(fs_host + 64) = 0; std::atomic_thread_fence(std::memory_order_seq_cst); *(volatile uint32_t*)(fs_host + 16) = e.gate_seq; }
         pp.active = false;
         promo_flush();
         dm_cur = nullptr;
@@ -3989,9 +3993,9 @@ void Engine::setup_experts() {
 #if !defined(STRATA_USE_HIP)
             {
                 const int fs = std::getenv("NCX_FAST_SYNC") ? std::atoi(std::getenv("NCX_FAST_SYNC")) : 3;
-                bool ok = fs > 0 && cudaHostAlloc((void**)&fs_host, 64, cudaHostAllocMapped) == cudaSuccess && cudaHostGetDevicePointer((void**)&fs_dev, fs_host, 0) == cudaSuccess;
+                bool ok = fs > 0 && cudaHostAlloc((void**)&fs_host, 128, cudaHostAllocMapped) == cudaSuccess && cudaHostGetDevicePointer((void**)&fs_dev, fs_host, 0) == cudaSuccess;
                 if (ok) {
-                    std::memset(fs_host, 0, 64);
+                    std::memset(fs_host, 0, 128);  // [64] ExpDesc + pair index of the expert the gate kernel runs
                     fs_gate = (fs & 2) && cpu_mapped;
                     fs_ids = (fs & 1) && cudaHostGetDevicePointer((void**)&fs_ids_dev, h_ids, 0) == cudaSuccess &&
                              cudaHostGetDevicePointer(&fs_lat_dev, h_lat.data(), 0) == cudaSuccess;
@@ -6447,8 +6451,8 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     };
     int took = -1;
     promo_resume = false;
-    const bool multi = phase == 3 && T == 1 && use_cpu && async_promo && missing.empty() && cpu_list.size() >= 2 && !dm_cur;
     if (multi && opt(32)) {
+    const bool multi = phase == 3 && T == 1 && use_cpu && async_promo && missing.empty() && cpu_list.size() >= 2 && (!dm_cur || dm_group);
         bool any = false;
         for (int e : cpu_list) {
             const size_t g = (size_t)(base_g + e);
@@ -6509,6 +6513,19 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         ++ab_bat;
         const bool cpu_gate = phase == 3 && decode_like && fs_gate && cpu_mapped && T <= 8 && opt(2);
         cpool->set_opt(opt(65536), opt(131072), opt(67108864));  // NCX_OPT 65536 = W2 of a single expert in two halves, 131072 = IQ2 signs without table, 67108864 = IQ1/IQ2 kernels with per-superblock index/sign/scale preparation
+        if (dm_cur && dm_group) {
+            volatile unsigned long long* hd = (volatile unsigned long long*)(fs_host + 64);
+            hd[0] = 0;
+            if (took >= 0) {
+                if (!dm_cf) { CK(cudaMalloc((void**)&dm_cf, 64)); CK(cudaMallocHost((void**)&dm_ch, 256)); CK(cudaMemset(dm_cf, 0, 64)); }
+                const size_t g = (size_t)(base_g + took);
+                const ncx::ExpDesc& d = h_tab_meta[g];
+                hd[0] = (unsigned long long)(size_t)(tier.d_pool + tier.slot_off[(size_t)tier.res[g]]);
+                hd[1] = (unsigned long long)d.w2off | (unsigned long long)d.c1 << 32 | (unsigned long long)d.c2 << 40;
+                hd[2] = (unsigned long long)by_e[(size_t)took][0]; hd[3] = (unsigned long long)(size_t)dm_cf; hd[4] = ++dm_cseq;
+            }
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+        }
         if (dm_cur) {
             std::memcpy(h_cpidx_m, cpair.data(), cpair.size() * 4);
             *(volatile int*)(fs_host + 32) = (int)cjobs.size();
@@ -6521,6 +6538,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     if (took >= 0) {  // after the submit: the CPU starts first, the copy is the first of this layer on stc
         const int g = base_g + took;
         fetch_expert(g, tier.res[(size_t)g], stc);
+        if (dm_cur) { dm_ch[dm_cseq & 63] = dm_cseq; CK(cudaMemcpyAsync(dm_cf, dm_ch + (dm_cseq & 63), 4, cudaMemcpyHostToDevice, stc)); }
         CK(cudaEventRecord(ev_copy, stc));
         (void)cudaStreamQuery(stc);  // Windows: hand the copy to the card now
         ++tier.misses;
@@ -7508,7 +7526,7 @@ void Engine::forward(const int* ids, int T) {
         if (l.ffn == 2) {
             const bool layer_ov = sm120_overlap_ok && ncx::sm120::overlap_supports_layer(l.moe_slot);
             pmark("pre");
-            const bool r86 = T == 1 && opt(262144) && defer_pool && !dm && !layer_ov && !use_wstep && !fuse_decode_ok(T) && dbgp == 0 && pack.is_gguf && R == 3;
+            const bool r86 = T == 1 && opt(262144) && defer_pool && (!dm || dm_group) && !layer_ov && !use_wstep && !fuse_decode_ok(T) && dbgp == 0 && pack.is_gguf && R == 3;
             tail86 = r86 && ncx::route_tail_sm86_ok(H, LAT, TOPK);
             front86 = false;
             if (r86 && cache_bias > 0.0f && d_tab_all && fs_ids && cpool && cpu_experts_on && (cpu_max_pinned > 0 || cpu_max_pageable > 0)) {  // the condition of pp.posted
@@ -7707,11 +7725,19 @@ void Engine::forward(const int* ids, int T) {
             if (defer_pool && dm) {
                 if (!pp.posted) { std::fprintf(stderr, "[ncx] doorman: internal error\n"); std::exit(7); }
                 dm_pump();
+                if (dm_group && tail86) {
+                    const auto& m0 = h_tab_meta[(size_t)l.moe_slot * NEXP];
+                    ++fs_gate_seq;
+                    if (!ncx::launch_gate_expert_sm86(m0.c1, m0.c2, TOPK, CLAMP, xs, fs_dev + 16, fs_gate_seq, 2400000000ll, fs_dev + 20, fs_dev + 64, st)) { std::fprintf(stderr, "[ncx] grouped hand-over: internal error\n"); std::exit(7); }
+                    ncx::launch_route_mix_dyn_sm86(xs.y, d_topk_wts, d_ycpu_m, d_cpidx_m, fs_dev + 32, l.latent_norm, d_znorm, EPS, st);
+                    ncx::launch_route_up_sm86(d_znorm, l.up, d_shared_out, l.f_write, l.f_ret, d_streams, st, l.up_q);
+                } else {
                 ncx::launch_wait_flag(fs_dev + 16, ++fs_gate_seq, st, 2400000000ll, fs_dev + 20);
                 ncx::launch_scatter_rows_dyn(d_ycpu_m, d_cpidx_m, fs_dev + 32, TOPK, xs.y, st);
                 ncx::launch_expert_combine(xs.y, d_topk_wts, T, TOPK, d_zroute, st);
                 nc_rmsnorm_bf16(d_zroute, l.latent_norm, d_znorm, T, LAT, EPS, st);
                 if (!lat_q8(d_znorm, l.up_q, d_routed_out, T, H, LAT)) bf16_linear(d_znorm, l.up, d_routed_out, T, H, LAT);
+                }
                 pmark("moe_norm_up");
             } else if (defer_pool) {  // routed tail: the copies issued before the mixer have had the mixer + shared expert to finish
                 run_moe_pool(l, T, 3);  // wait for the router ids (the mixer + shared expert are queued), classify, start the copies / CPU experts
@@ -7746,7 +7772,15 @@ void Engine::forward(const int* ids, int T) {
         }
         pmark(l.ffn == 1 ? "ffn_dense" : (l.ffn == 2 ? "ffn_moe_rest" : "other"));
         if (l.ffn == 2) { tl_card(l.moe_slot, 4); tl_host(l.moe_slot, 1); }
-        if (dm) {
+        if (dm && dm_group) {
+            dm_q[dm_tail++ & 31] = {&l, fs_ids_seq, fs_gate_seq};
+            dm_pump();
+            if (++dm_open >= (l.moe_slot == 0 ? 1 : dm_group) || l.moe_slot + 1 == ahead_layers) {  // several layers per hand-over: each one costs the card about 11 us under WDDM
+                (void)cudaStreamQuery(st);
+                while (dm_tail - dm_head > dm_open) dm_serve();
+                dm_open = 0;
+            }
+        } else if (dm) {
             (void)cudaStreamQuery(st);  // Windows: hand the queued work to the card
             dm_q[dm_tail++ & 31] = {&l, fs_ids_seq, fs_gate_seq};
             dm_pump();
@@ -7905,6 +7939,7 @@ void Engine::forward(const int* ids, int T) {
     if (dm_on) {
         while (dm_head != dm_tail) dm_serve();
         if (dm_pend) { cpool->wait(); dm_pend = false; }
+        if (*(volatile uint32_t*)(fs_host + 20) != 0) { std::fprintf(stderr, "[ncx] grouped hand-over: the card did not wait long enough for the host, the queued work is void\n"); std::exit(7); }
         dm_lo = 1; dm_hi = 0;
     }
     if (pf_pending) { CK(cudaStreamWaitEvent(st, ev_pfj, 0)); pf_pending = false; }
