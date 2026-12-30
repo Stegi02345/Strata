@@ -1,5 +1,6 @@
 // ncx_cpu_expert_impl.hpp - internals shared by the ncx CPU expert translation units (scalar / AVX2 / AVX-512).
 #pragma once
+#include <cstdlib>
 #include <cstdint>
 #include <cstring>
 
@@ -133,6 +134,12 @@ void rows_dot_avx1(const Tables& T, int code, const uint8_t* base, int rows, int
                    float* out);
 void rows_dot_iq_avx2(int code, const uint8_t* base, int K, int r0, int nrows, const float* x, float* out);
 void rows_dot_iq_m_avx2(int code, const uint8_t* base, int K, int r0, int nrows, const float* const* xs, int M, float* const* outs);
+void rows_dot_iq_avx2_fast(int code, const uint8_t* base, int K, int r0, int nrows, const float* x, float* out);
+void rows_dot_iq_m_avx2_fast(int code, const uint8_t* base, int K, int r0, int nrows, const float* const* xs, int M, float* const* outs);
+inline bool iq_cpu_fast() {  // NCX_CPU_IQ_FAST=0: the older IQ kernels (same results)
+    static const bool on = [] { const char* v = std::getenv("NCX_CPU_IQ_FAST"); return !v || std::atoi(v) != 0; }();
+    return on;
+}
 void rows_dot_iq_avx512(int code, const uint8_t* base, int K, int r0, int nrows, const float* x, float* out);
 void rows_dot_iq_m_avx512(int code, const uint8_t* base, int K, int r0, int nrows, const float* const* xs, int M, float* const* outs);
 #endif
