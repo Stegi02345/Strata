@@ -727,6 +727,23 @@ struct Engine {
     // 1048576 = Ampere kernels of the DSA layers, the stream norm before the mixer and the GDP step (ncx_dsa_sm86.cuh)
     // NCX_AB=<mask>: the bits (1 = NCX_AHEAD) that alternate on / off inside one run (measurement only)
     int opt_mask = std::getenv("NCX_OPT") ? std::atoi(std::getenv("NCX_OPT")) : ~256;  // 256 (doorman) was measured slower: off
+    // 536870912 (with NCX_PAR=1): early experts on a second stream beside the mixer
+    int par_on = std::getenv("NCX_PAR") ? std::atoi(std::getenv("NCX_PAR")) : 0;
+    bool par_open = false, par_ready = false;
+    int8_t* par_aq = nullptr;
+    float* par_as = nullptr;
+    cudaStream_t st_par = nullptr;
+    cudaEvent_t ev_par0 = nullptr, ev_par1 = nullptr;
+    bool par_init() {
+        if (par_ready) return true;
+        if (cudaMalloc((void**)&par_aq, (size_t)TOPK * 8192) != cudaSuccess || cudaMalloc((void**)&par_as, (size_t)TOPK * 32 * 4) != cudaSuccess ||
+            cudaStreamCreateWithFlags(&st_par, cudaStreamNonBlocking) != cudaSuccess ||
+            cudaEventCreateWithFlags(&ev_par0, cudaEventDisableTiming) != cudaSuccess || cudaEventCreateWithFlags(&ev_par1, cudaEventDisableTiming) != cudaSuccess) {
+            (void)cudaGetLastError(); par_on = 0; return false;
+        }
+        std::fprintf(stderr, "[ncx] experts beside the mixer: second stream (NCX_PAR)\n");
+        return par_ready = true;
+    }
     int ab_mask = std::getenv("NCX_AB") ? std::atoi(std::getenv("NCX_AB")) : 0;
     bool opt(int bit) const { return (opt_mask & bit) && (ab_use || !(ab_mask & bit)); }
     bool ab_use = true;
@@ -6040,6 +6057,7 @@ void Engine::pool_group(const std::vector<int>& experts, const std::vector<std::
 }
 
 void Engine::run_moe_pool(Layer& l, int T, int phase) {
+    if (phase == 3 && par_open) { par_open = false; CK(cudaStreamWaitEvent(st, ev_par1, 0)); }  // everything after the mixer + shared expert may use the experts' result
     if (phase == 2) {  // finish of a decode step whose copies were issued by phase 3: wait for them, run the experts, collect the CPU experts, combine
         if (!pp.grp.empty() && !(kcopy_opt && !cpool)) CK(cudaStreamWaitEvent(st, ev_copy, 0));
         if (!pp.res_list.empty() || !pp.grp.empty()) {
@@ -6140,6 +6158,16 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
 #endif
             ncx::set_expert_rows(T);
             exp86_next(l.moe_slot, T);
+            if (phase == 1 && par_on && T == 1 && front86 && opt(536870912) && par_init()) {  // beside the mixer on a second stream, with activation planes of their own (xs.aq/as alias the mixer's buffers)
+                ncx::ExpertScratch xp = xs;
+                xp.aq = par_aq; xp.as = par_as;
+                CK(cudaEventRecord(ev_par0, st));
+                CK(cudaStreamWaitEvent(st_par, ev_par0, 0));
+                ncx::launch_expert_pairs(d_tab_all + (size_t)l.moe_slot * NEXP, d_topk_ids, nullptr, P, TOPK, CLAMP, d_e8p, xp, st_par);
+                CK(cudaEventRecord(ev_par1, st_par));
+                if (par_on == 2) (void)cudaStreamQuery(st_par);
+                par_open = true;
+            } else
             ncx::launch_expert_pairs(d_tab_all + (size_t)l.moe_slot * NEXP, d_topk_ids, nullptr, P, TOPK, CLAMP, d_e8p, xs, st);
         }
         if (phase == 1 && kick_test && opt(128)) (void)cudaStreamQuery(st);  // probe: what does one more submission per layer cost?
