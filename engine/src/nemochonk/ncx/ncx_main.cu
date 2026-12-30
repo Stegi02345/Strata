@@ -7272,8 +7272,18 @@ void Engine::forward(const int* ids, int T) {
     pmark("start");
     kv_ensure(pos + T);
     if (peer) peer->begin_token(T, CLAMP);  // direct mode: the peer card runs the whole step as one graph, handshakes by mailbox
-    embed_rows(ids, T);
-    nc_embed_to_wide_streams(d_emb, d_streams, T, H, R, st);
+    if (T == 1 && opt(2097152) && embed_t->code == ncx::C_BF16 && !img_active && ev_emb_done) {
+        // the 6 KiB row is read straight from the pinned buffer: a copy command would queue behind the expert promotions of the last layers
+        if (emb_inflight) { CK(cudaEventSynchronize(ev_emb_done)); emb_inflight = false; }
+        std::memcpy(h_emb_raw, emb_host.data() + (size_t)ids[0] * emb_row_bytes, emb_row_bytes);
+        nc_embed_to_wide_streams((const bf16*)h_emb_raw, d_streams, 1, H, R, st);
+        CK(cudaEventRecord(ev_emb_done, st)); emb_inflight = true;
+        static bool said = false;
+        if (!said) { said = true; std::fprintf(stderr, "[ncx] embedding row: read from host memory (NCX_OPT 2097152)\n"); }
+    } else {
+        embed_rows(ids, T);
+        nc_embed_to_wide_streams(d_emb, d_streams, T, H, R, st);
+    }
     const bool kick0 = T == 1 && opt(4096);  // Windows: hand the first layers to the idle card at once instead of with the first MoE layer
     if (kick0) (void)cudaStreamQuery(st);
     int bi = 0;
