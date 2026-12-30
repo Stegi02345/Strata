@@ -148,6 +148,56 @@ __global__ void __launch_bounds__(RB * 32) k_up(const __nv_bfloat16* __restrict_
     }
 }
 
+// block 0: [wait for the host,] route86::k_mix; the others: k_up, weights and streams already requested while they wait for block 0
+struct Mix { const float *y, *wts, *src; const int* pidx; const __nv_bfloat16* nw; int n; float eps; const volatile uint32_t* gate; uint32_t gseq; long long limit; volatile uint32_t* late; uint32_t seq; };
+__device__ uint32_t x_mix;
+template <int RB>
+__global__ void __launch_bounds__(RB * 32) k_mixup(const Mix m, __nv_bfloat16* zn, const int8_t* __restrict__ up, const __nv_bfloat16* __restrict__ add,
+                                                   const float* __restrict__ wp, const float* __restrict__ rp, float* __restrict__ streams) {
+    constexpr int H = 3072, L = 768;
+    const int tid = threadIdx.x;
+    if (blockIdx.x == 0) {
+        if (m.gate) {
+            if (tid == 0) {
+                const long long t0 = clock64();
+                bool ok;
+                while (!(ok = *m.gate == m.gseq) && clock64() - t0 < m.limit) {}
+                if (!ok) *m.late = m.gseq;
+                __threadfence_system();
+            }
+            __syncthreads();
+        }
+        route86::mix_body(m.y, m.wts, m.src, m.pidx, m.n, m.nw, zn, m.eps);
+        __threadfence();
+        __syncthreads();
+        if (tid == 0) *(volatile uint32_t*)&x_mix = m.seq;
+        return;
+    }
+    const int lane = tid & 31, row = ((int)blockIdx.x - 1) * RB + (tid >> 5);
+    const uint2* wr = reinterpret_cast<const uint2*>(up + (size_t)row * L);
+    const __half* ws = scales(up, (size_t)H * L) + (size_t)row * (L / 32);
+    W8 w[3] = {ld(wr, ws, lane, 0), ld(wr, ws, lane, 1), ld(wr, ws, lane, 2)};
+    float e = 0.0f, s[3], fw[3], fr[3], d;
+    if (lane == 0) {
+        e = __bfloat162float(add[row]);
+        #pragma unroll
+        for (int i = 0; i < 3; ++i) { s[i] = streams[row + i * H]; fw[i] = wp[i]; fr[i] = rp[i]; }
+    }
+    if (tid == 0) { while (*(const volatile uint32_t*)&x_mix != m.seq) __nanosleep(64); __threadfence(); }
+    __syncthreads();
+    const uint4* za = reinterpret_cast<const uint4*>(zn);
+    const uint4 x[3] = {za[lane], za[lane + 32], za[lane + 64]};
+    d = 0.0f;
+    #pragma unroll
+    for (int i = 0; i < 3; ++i) d = mac(w[i], x[i], d);
+    d = route86::wsum(d);
+    if (lane == 0) {
+        const float u = route86::rnd(d) + e;
+        #pragma unroll
+        for (int i = 0; i < 3; ++i) streams[row + i * H] = fmaf(s[i], fr[i], fw[i] * u);
+    }
+}
+
 // y[M,N] = x[M,K] W^T, M <= 8
 template <int K, int M>
 __global__ void __launch_bounds__(128) k_rows(const int8_t* __restrict__ w, const __nv_bfloat16* __restrict__ x, __nv_bfloat16* __restrict__ y, int N) {

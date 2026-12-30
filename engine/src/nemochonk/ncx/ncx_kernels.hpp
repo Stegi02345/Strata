@@ -318,6 +318,8 @@ bool launch_route_front_sm86(const float* streams, const float* read_param, cons
                              float* router, __nv_bfloat16* latent, int32_t* ids, float* wts, int* h_ids, void* h_lat, void* flag, uint32_t seq, cudaStream_t st, const int8_t* down_q = nullptr);
 bool route_tail_sm86_ok(int H, int L, int K);
 void launch_route_mix_sm86(const float* y, const float* wts, const float* cpu_rows, const int* cpu_idx, int n, const __nv_bfloat16* norm_w, __nv_bfloat16* out, float eps, cudaStream_t st);
+void launch_route_mixup_sm86(const float* y, const float* wts, const float* cpu_rows, const int* cpu_idx, int n, const __nv_bfloat16* norm_w, __nv_bfloat16* zn, float eps, const void* gate, uint32_t gseq,
+                             long long limit, void* late, const int8_t* up_q, const __nv_bfloat16* add, const float* wp, const float* rp, float* streams, cudaStream_t st);
 void launch_route_up_sm86(const __nv_bfloat16* zn, const __nv_bfloat16* up, const __nv_bfloat16* add, const float* wp, const float* rp, float* streams, cudaStream_t st, const int8_t* up_q = nullptr);
 // latent projections [N,K] kept as Q8_0 (ncx_latq8_sm86.cuh: int8[N * K], then fp16 scales per 32): y[M,N] = x[M,K] W^T for M <= 8; the whole matrix as bf16
 void launch_latq8_rows(const int8_t* w, const __nv_bfloat16* x, int M, int N, int K, __nv_bfloat16* y, cudaStream_t st);

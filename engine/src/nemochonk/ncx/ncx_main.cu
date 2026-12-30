@@ -2300,6 +2300,8 @@ struct Engine {
     DmEnt dm_q[32]; int dm_head = 0, dm_tail = 0;
     const DmEnt* dm_cur = nullptr;      // the layer that is being served
     int dm_lo = 1, dm_hi = 0;           // MoE layers whose kernels are queued but not served: their experts must not be evicted
+    const bool mixup_on = std::getenv("NCX_MIXUP") != nullptr;  // brought nothing
+    int mixup = 0, mixup_n = 0;         // routed tail: 1 = wait + mix + up, 2 = mix + up in one launch; rows of the CPU
     int dm_window = std::getenv("NCX_DM_AHEAD") ? std::max(1, std::atoi(std::getenv("NCX_DM_AHEAD"))) : 1;
     long dm_n = 0;
     bool dm_ready() const { return dm_head != dm_tail && *(const volatile uint32_t*)fs_host == dm_q[dm_head & 31].ids_seq; }
@@ -6112,8 +6114,11 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             if (gate) {  // queue the scatter + combine now, behind a kernel that waits for the CPU's flag: no launch latency after the CPU is done
                 std::memcpy(h_cpidx_m, pp.cpair.data(), pp.cpair.size() * 4);
                 const bool ahead = ahead_opt && ahead_ok && opt(1) && !ahead_ssd && !ht_cpu;
-                ncx::launch_wait_flag(fs_dev + 16, ++fs_gate_seq, st, ahead ? 2400000000ll : 900000000ll, fs_dev + 20);  // about 1.4 s / 0.5 s
-                if (tail86) ncx::launch_route_mix_sm86(xs.y, d_topk_wts, d_ycpu_m, d_cpidx_m, (int)pp.cjobs.size(), l.latent_norm, d_znorm, EPS, st);
+                const bool fuse = ahead && tail86 && opt(64) && mixup_on && l.up_q;  // run_layer launches wait + mix + up in one
+                if (fuse) { ++fs_gate_seq; mixup = 1; mixup_n = (int)pp.cjobs.size(); }
+                else ncx::launch_wait_flag(fs_dev + 16, ++fs_gate_seq, st, ahead ? 2400000000ll : 900000000ll, fs_dev + 20);  // about 1.4 s / 0.5 s
+                if (fuse) {}
+                else if (tail86) ncx::launch_route_mix_sm86(xs.y, d_topk_wts, d_ycpu_m, d_cpidx_m, (int)pp.cjobs.size(), l.latent_norm, d_znorm, EPS, st);
                 else {
                 ncx::launch_scatter_rows(d_ycpu_m, d_cpidx_m, (int)pp.cjobs.size(), xs.y, st);
                 ncx::launch_expert_combine(xs.y, d_topk_wts, T, TOPK, d_zroute, st);
@@ -6149,7 +6154,8 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
                 ncx::launch_scatter_rows(d_ycpu, d_cpidx, (int)pp.cjobs.size(), xs.y, st);
             }
         }
-        if (tail86) ncx::launch_route_mix_sm86(xs.y, d_topk_wts, nullptr, nullptr, 0, l.latent_norm, d_znorm, EPS, st);
+        if (tail86 && mixup_on && l.up_q) { mixup = 2; mixup_n = 0; }
+        else if (tail86) ncx::launch_route_mix_sm86(xs.y, d_topk_wts, nullptr, nullptr, 0, l.latent_norm, d_znorm, EPS, st);
         else ncx::launch_expert_combine(xs.y, d_topk_wts, T, TOPK, d_zroute, st);
         pp.active = false;
         return;
@@ -7714,7 +7720,11 @@ void Engine::forward(const int* ids, int T) {
                 if (T <= 8) run_moe_pool(l, T, 2);  // one launch of the resident + promoted experts after the copies, CPU experts, combine (a prefill chunk did all of it in phase 3)
                 hts(5);
                 pmark(pp.cjobs.empty() ? "comb_hit" : (pp.cjobs.size() == 1 ? "comb_miss1" : (pp.cjobs.size() == 2 ? "comb_miss2" : "comb_miss3+")));
-                if (tail86) ncx::launch_route_up_sm86(d_znorm, l.up, d_shared_out, l.f_write, l.f_ret, d_streams, st, l.up_q);
+                if (mixup) {
+                    ncx::launch_route_mixup_sm86(xs.y, d_topk_wts, d_ycpu_m, d_cpidx_m, mixup_n, l.latent_norm, d_znorm, EPS, mixup == 1 ? fs_dev + 16 : nullptr, fs_gate_seq, 2400000000ll, fs_dev + 20,
+                                                 l.up_q, d_shared_out, l.f_write, l.f_ret, d_streams, st);
+                    mixup = 0;
+                } else if (tail86) ncx::launch_route_up_sm86(d_znorm, l.up, d_shared_out, l.f_write, l.f_ret, d_streams, st, l.up_q);
                 else {
                 nc_rmsnorm_bf16(d_zroute, l.latent_norm, d_znorm, T, LAT, EPS, st);
                 if (!lat_q8(d_znorm, l.up_q, d_routed_out, T, H, LAT)) bf16_linear(d_znorm, l.up, d_routed_out, T, H, LAT);

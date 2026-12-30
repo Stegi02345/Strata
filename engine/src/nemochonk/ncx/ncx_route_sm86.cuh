@@ -197,12 +197,17 @@ __global__ void __launch_bounds__(RB * 32) k_front(const Front a) {
 }
 
 // k_scatter_rows (n rows of the CPU) + k_expert_combine + k_rmsnorm_tmpl
-__global__ void __launch_bounds__(256) k_mix(const float* __restrict__ y, const float* __restrict__ wts, const float* __restrict__ src, const int* __restrict__ pidx, int n,
+__device__ __forceinline__ void mix_body(const float* __restrict__ y, const float* __restrict__ wts, const float* __restrict__ src, const int* __restrict__ pidx, int n,
                                              const __nv_bfloat16* __restrict__ nw, __nv_bfloat16* __restrict__ out, float eps) {
     constexpr int KT = 10, L = 768;
     __shared__ int s_r[KT];
     __shared__ float s_warp[8];
     const int tid = threadIdx.x;
+    if (tid >= 256) {  // block of 512 threads (latq8::k_mixup): only the barriers
+        if (n > 0) { __syncthreads(); __syncthreads(); }
+        inv_rms(s_warp, 0.0f, tid, (float)L, eps);
+        return;
+    }
     if (n > 0) {
         if (tid < KT) s_r[tid] = -1;
         __syncthreads();
@@ -229,6 +234,9 @@ __global__ void __launch_bounds__(256) k_mix(const float* __restrict__ y, const 
     #pragma unroll
     for (int i = 0; i < 3; ++i) out[tid + i * 256] = __float2bfloat16(x[i] * s_warp[0] * __bfloat162float(nw[tid + i * 256]));
 }
+
+__global__ void __launch_bounds__(256) k_mix(const float* __restrict__ y, const float* __restrict__ wts, const float* __restrict__ src, const int* __restrict__ pidx, int n,
+                                             const __nv_bfloat16* __restrict__ nw, __nv_bfloat16* __restrict__ out, float eps) { mix_body(y, wts, src, pidx, n, nw, out, eps); }
 
 // k_bf16_gemv_m1 (3072 x 768) + k_wide_write_v4 with the shared expert as second update
 template <int RB>
@@ -278,6 +286,16 @@ bool launch_route_front_sm86(const float* streams, const float* read_param, cons
     if (down_q) latq8::k_front<16, 3><<<(E + L) / 16, 512, 0, st>>>(a, down_q);
     else route86::k_front<16, 3><<<(E + L) / 16, 512, 0, st>>>(a);
     return true;
+}
+// [wait for the host +] mix + up projection + stream write in one launch
+void launch_route_mixup_sm86(const float* y, const float* wts, const float* cpu_rows, const int* cpu_idx, int n, const __nv_bfloat16* norm_w, __nv_bfloat16* zn, float eps, const void* gate, uint32_t gseq,
+                             long long limit, void* late, const int8_t* up_q, const __nv_bfloat16* add, const float* wp, const float* rp, float* streams, cudaStream_t st) {
+    static uint32_t seq = 0;
+    static bool said = false;
+    if (!said) { said = true; std::fprintf(stderr, "[ncx] routed tail decode: wait + mix + up projection in one launch (NCX_MIXUP)\n"); }
+    if (++seq == 0) seq = 1;
+    const latq8::Mix m{y, wts, cpu_rows, cpu_idx, norm_w, n, eps, (const volatile uint32_t*)gate, gseq, limit, (volatile uint32_t*)late, seq};
+    latq8::k_mixup<16><<<1 + 3072 / 16, 512, 0, st>>>(m, zn, up_q, add, wp, rp, streams);
 }
 bool route_tail_sm86_ok(int H, int L, int K) { return H == 3072 && L == 768 && K == 10 && gin86::is_ampere(); }
 void launch_route_mix_sm86(const float* y, const float* wts, const float* cpu_rows, const int* cpu_idx, int n, const __nv_bfloat16* norm_w, __nv_bfloat16* out, float eps, cudaStream_t st) {
