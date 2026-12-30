@@ -101,7 +101,7 @@ bool pp_trunk_init(int max_rows, int max_k, int x16);
 bool pp_trunk_ready(int M, int K);
 int pp_trunk_tile_rows(int M, int K);
 void launch_pp_gemm_bf16(const int8_t* q, const float* sc, const __nv_bfloat16* x, int M, int N, int K, bool fwht, bool act, float cs,
-                         __nv_bfloat16* y, cudaStream_t st);
+                         __nv_bfloat16* y, cudaStream_t st, int ldy = 0 /* 0 = N */);
 // DP4A S8_K prefill (sm_61+). K must be a multiple of 128. Scratch holds the activation planes and scales.
 inline size_t pp_dp4a_bytes(int M, int K, bool x16) {
     const size_t elems = (size_t)M * K;
@@ -277,6 +277,10 @@ void launch_gemv_iq_f32(int code, const uint8_t* raw, const __nv_bfloat16* x, in
 void launch_gdp_in_iq6(const int codes[4], const uint8_t* const raws[4], const int ns[4],
                        const __nv_bfloat16* w_decay, int n_decay, const __nv_bfloat16* w_beta, int n_beta,
                        const __nv_bfloat16* x, int M, int K, __nv_bfloat16* dst, cudaStream_t st);
+// Ampere, raw IQ formats: q | k | v | gate of a prompt chunk in one GEMM, straight into dst[M, ld] (bit-identical to the separate calls); false = not possible
+bool launch_gdp_in_pp(const int codes[4], const uint8_t* const raws[4], const int ns[4], const __nv_bfloat16* x, int M, int K,
+                      void* scratch, size_t scratch_bytes, __nv_bfloat16* dst, int ld, cudaStream_t st);
+void launch_put_cols(const __nv_bfloat16* a, int na, const __nv_bfloat16* b, int nb, int T, __nv_bfloat16* dst, int ld, int off, cudaStream_t st);
 void launch_pack_6_bf16(const __nv_bfloat16* a0, int n0, const __nv_bfloat16* a1, int n1,
                         const __nv_bfloat16* a2, int n2, const __nv_bfloat16* a3, int n3,
                         const __nv_bfloat16* a4, int n4, const __nv_bfloat16* a5, int n5,

@@ -6394,6 +6394,19 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
                 qlin(g.w_in_parts[4], d_normed, 1, dst + DQ + DK + DV + DG);
                 qlin(g.w_in_parts[5], d_normed, 1, dst + DQ + DK + DV + DG + DD);
             } else {
+#if !defined(STRATA_USE_HIP)
+                if (iq_pp_int8 && use_pp && !sm120_prefill_on && T >= 64 && g.w_in_parts[4].bf && g.w_in_parts[5].bf) {
+                    const int codes[4] = {g.w_in_parts[0].code, g.w_in_parts[1].code, g.w_in_parts[2].code, g.w_in_parts[3].code};
+                    const uint8_t* raws[4] = {g.w_in_parts[0].raw, g.w_in_parts[1].raw, g.w_in_parts[2].raw, g.w_in_parts[3].raw};
+                    const int ns[4] = {DQ, DK, DV, DG};
+                    if (ncx::launch_gdp_in_pp(codes, raws, ns, d_normed, T, H, d_wscratch, wscratch_elems * sizeof(bf16), dst, GDP_FUSED, st)) {
+                        qlin(g.w_in_parts[4], d_normed, T, d_gdp_decay);
+                        qlin(g.w_in_parts[5], d_normed, T, d_gdp_beta);
+                        ncx::launch_put_cols(d_gdp_decay, DD, d_gdp_beta, DB, T, dst, GDP_FUSED, DQ + DK + DV + DG, st);
+                        return;
+                    }
+                }
+#endif
                 qlin(g.w_in_parts[0], d_normed, T, d_gdp_q);
                 qlin(g.w_in_parts[1], d_normed, T, d_gdp_k);
                 qlin(g.w_in_parts[2], d_normed, T, d_gdp_v);

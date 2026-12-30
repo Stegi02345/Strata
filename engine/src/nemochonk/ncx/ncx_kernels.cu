@@ -1469,6 +1469,7 @@ void launch_slice_out_h_f32(const __half* c, int M, int nn, int N, int n0, float
 }
 #endif
 #include "ncx_pp_trunk.cuh"
+#include "ncx_gin_sm86.cuh"  // Ampere: GDP input projection for raw IQ weights (decode + prefill)
 #include "ncx_pp_trunk_dp4a.cuh"
 #include "ncx_qsub_trunk.cuh"
 #include "ncx_hip_trunk.cuh"
@@ -2633,6 +2634,7 @@ void launch_gdp_in_iq6(const int codes[4], const uint8_t* const raws[4], const i
 #if defined(STRATA_USE_HIP)
     hipiq::launch_gdp_in_iq6_hip(codes, raws, ns, w_decay, n_decay, w_beta, n_beta, x, M, K, dst, st);
 #else
+    if (gin86::launch(codes, raws, ns, w_decay, n_decay, w_beta, n_beta, x, M, K, dst, st)) return;
     iqtrunk::launch_gdp_in_iq6_impl(codes, raws, ns, w_decay, n_decay, w_beta, n_beta, x, M, K, dst, st);
 #endif
 }
@@ -2670,6 +2672,19 @@ __global__ void k_pack_6_bf16(const __nv_bfloat16* a0, int n0, const __nv_bfloat
     else v = a5[(size_t)t * n5 + (c - n0 - n1 - n2 - n3 - n4)];
     dst[(size_t)t * tot + c] = v;
 }
+
+#if !defined(STRATA_USE_HIP)
+bool launch_gdp_in_pp(const int codes[4], const uint8_t* const raws[4], const int ns[4], const __nv_bfloat16* x, int M, int K,
+                      void* scratch, size_t scratch_bytes, __nv_bfloat16* dst, int ld, cudaStream_t st) {
+    if (!scratch || !gin86::pp_ok(codes, ns, M, K, scratch_bytes)) return false;
+    gin86::launch_pp(codes, raws, ns, x, M, K, scratch, dst, ld, st);
+    return true;
+}
+void launch_put_cols(const __nv_bfloat16* a, int na, const __nv_bfloat16* b, int nb, int T, __nv_bfloat16* dst, int ld, int off, cudaStream_t st) {
+    const long long n = (long long)T * (na + nb);
+    gin86::k_put_cols<<<(unsigned)((n + 255) / 256), 256, 0, st>>>(a, na, b, nb, T, ld, off, dst);
+}
+#endif
 
 void launch_pack_6_bf16(const __nv_bfloat16* a0, int n0, const __nv_bfloat16* a1, int n1,
                         const __nv_bfloat16* a2, int n2, const __nv_bfloat16* a3, int n3,
