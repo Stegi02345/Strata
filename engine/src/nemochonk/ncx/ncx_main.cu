@@ -728,7 +728,6 @@ struct Engine {
     // 1048576 = Ampere kernels of the DSA layers, the stream norm before the mixer and the GDP step (ncx_dsa_sm86.cuh)
     // 33554432 = mixer output + stream write + FFN norm in one launch (ncx_mixout_sm86.cuh)
     // NCX_AB=<mask>: the bits (1 = NCX_AHEAD) that alternate on / off inside one run (measurement only)
-    int opt_mask = std::getenv("NCX_OPT") ? std::atoi(std::getenv("NCX_OPT")) : ~256;  // 256 (doorman) was measured slower: off
     // 536870912 (with NCX_PAR=1): early experts on a second stream beside the mixer
     int par_on = std::getenv("NCX_PAR") ? std::atoi(std::getenv("NCX_PAR")) : 0;
     bool par_open = false, par_ready = false;
@@ -746,6 +745,7 @@ struct Engine {
         std::fprintf(stderr, "[ncx] experts beside the mixer: second stream (NCX_PAR)\n");
         return par_ready = true;
     }
+    int opt_mask = std::getenv("NCX_OPT") ? std::atoi(std::getenv("NCX_OPT")) : ~(256 | 1073741824);  // 256 (doorman) and 1073741824 (shared expert in one launch) were measured slower: off
     int ab_mask = std::getenv("NCX_AB") ? std::atoi(std::getenv("NCX_AB")) : 0;
     bool opt(int bit) const { return (opt_mask & bit) && (ab_use || !(ab_mask & bit)); }
     bool ab_use = true;
@@ -1852,6 +1852,8 @@ struct Engine {
     }
     // shared expert w1 + w2 of one row in two launches; false = nothing launched. NCX_OPT bits: 512 here, 1024 for the LM head below
     bool shared_sm86(const Layer& l, int T) {
+        if (T == 1 && opt(512) && opt(1073741824) && l.sh_w1.is_iq() && l.sh_w2.is_iq() &&
+            ncx::launch_shared1_sm86(l.sh_w1.code, l.sh_w1.raw, l.sh_w1.N, l.sh_w1.K, l.sh_w2.code, l.sh_w2.raw, l.sh_w2.N, l.sh_w2.K, d_ffn_in, CLAMP, d_shared_inter, d_shared_out, st)) return true;
         return T == 1 && opt(512) && l.sh_w1.is_iq() && l.sh_w2.is_iq() &&
                ncx::launch_shared_sm86(l.sh_w1.code, l.sh_w1.raw, l.sh_w1.N, l.sh_w1.K, l.sh_w2.code, l.sh_w2.raw, l.sh_w2.N, l.sh_w2.K,
                                        d_ffn_in, CLAMP, d_shared_inter, d_shared_out, st);

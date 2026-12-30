@@ -2892,6 +2892,7 @@ void launch_biased_router_topk(const float* router_logits, const float* router_b
 }
 #include "ncx_route_sm86.cuh"  // Ampere: the bf16 path around the routed experts (decode, one row)
 #include "ncx_mixout_sm86.cuh"  // Ampere: mixer output + stream write + FFN norm (decode, one row)
+#include "ncx_shared_sm86.cuh"  // Ampere: the shared expert in one launch (decode, one row)
 // Hot-selected-page VRAM cache/ring for --kv-resident (zero host sync, bit-exact)
 // ============================================================================
 struct KvHotCacheMeta {

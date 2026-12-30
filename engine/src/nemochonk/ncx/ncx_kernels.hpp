@@ -292,6 +292,8 @@ void launch_dense_col_rows(const uint8_t* col, const __nv_bfloat16* x, int M, bo
 void launch_dense_col_bf16(const uint8_t* col, __nv_bfloat16* out, cudaStream_t st);
 void launch_dense_col_q8_64(const uint8_t* col, int8_t* wq, float* wsc, cudaStream_t st);
 bool launch_wo_sm86(int code, const uint8_t* raw, const __nv_bfloat16* x, int N, int K, __nv_bfloat16* y, cudaStream_t st);
+bool launch_shared1_sm86(int c1, const uint8_t* r1, int N1, int K1, int c2, const uint8_t* r2, int N2, int K2, const __nv_bfloat16* x, float cs,
+                         __nv_bfloat16* mid, __nv_bfloat16* y, cudaStream_t st);
 bool launch_shared_sm86(int c1, const uint8_t* r1, int N1, int K1, int c2, const uint8_t* r2, int N2, int K2, const __nv_bfloat16* x, float cs,
                         __nv_bfloat16* mid, __nv_bfloat16* y, cudaStream_t st);
 void launch_gdp_in_iq6(const int codes[4], const uint8_t* const raws[4], const int ns[4],
