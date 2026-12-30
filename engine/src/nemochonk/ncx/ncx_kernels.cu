@@ -2691,7 +2691,7 @@ __global__ void __launch_bounds__(256) k_ncx_biased_router_topk(
     const float* __restrict__ logits, const float* __restrict__ biases,
     const ExpDesc* __restrict__ tab_layer, const uint8_t* __restrict__ peer_own_layer,
     float cache_bias, int32_t* __restrict__ topk_ids, float* __restrict__ topk_weights,
-    int E, int K, float routed_scale) {
+    int E, int K, float routed_scale, int keep) {
     const int t = blockIdx.x;
     const int tid = threadIdx.x;
     const int wid = tid >> 5, lane = tid & 31;
@@ -2701,13 +2701,15 @@ __global__ void __launch_bounds__(256) k_ncx_biased_router_topk(
     int32_t id1 = (e1 < E) ? e1 : 0x7FFFFFFF;
     float ky0 = -FLT_MAX, sc0 = 0.0f;
     float ky1 = -FLT_MAX, sc1 = 0.0f;
+    float add0 = 0.0f, add1 = 0.0f;  // residency bonus, applied from rank `keep` on: the first `keep` picks are the model's own
     if (e0 < E) {
         const float lg = l_row[e0];
         sc0 = ncx_b_sigmoid(lg);
         float b0 = biases ? biases[e0] : 0.0f;
         if ((__float_as_uint(b0) & 0x7FFFFFFFu) > 0x7F800000u) b0 = 0.0f;
         const bool in_vram = (tab_layer && tab_layer[e0].base != nullptr) || (peer_own_layer && peer_own_layer[e0] != 0);
-        ky0 = ncx_b_sanitize(sc0 + b0 + (in_vram ? cache_bias : 0.0f));
+        add0 = in_vram ? cache_bias : 0.0f;
+        ky0 = keep > 0 ? ncx_b_sanitize(sc0 + b0) : ncx_b_sanitize(sc0 + b0 + add0);
     }
     if (e1 < E) {
         const float lg = l_row[e1];
@@ -2715,7 +2717,8 @@ __global__ void __launch_bounds__(256) k_ncx_biased_router_topk(
         float b1 = biases ? biases[e1] : 0.0f;
         if ((__float_as_uint(b1) & 0x7FFFFFFFu) > 0x7F800000u) b1 = 0.0f;
         const bool in_vram = (tab_layer && tab_layer[e1].base != nullptr) || (peer_own_layer && peer_own_layer[e1] != 0);
-        ky1 = ncx_b_sanitize(sc1 + b1 + (in_vram ? cache_bias : 0.0f));
+        add1 = in_vram ? cache_bias : 0.0f;
+        ky1 = keep > 0 ? ncx_b_sanitize(sc1 + b1) : ncx_b_sanitize(sc1 + b1 + add1);
     }
     __shared__ float s_val[2][8];
     __shared__ int32_t s_idx[2][8];
@@ -2725,6 +2728,10 @@ __global__ void __launch_bounds__(256) k_ncx_biased_router_topk(
     int32_t* ids = topk_ids + (int64_t)t * K;
     float* wts = topk_weights + (int64_t)t * K;
     for (int k = 0; k < K; ++k) {
+        if (k == keep && k > 0) {
+            if (id0 != 0x7FFFFFFF) ky0 = ncx_b_sanitize(ky0 + add0);
+            if (id1 != 0x7FFFFFFF) ky1 = ncx_b_sanitize(ky1 + add1);
+        }
         float bv = ky0; int32_t bi = id0; float bs = sc0;
         if (ncx_b_better(ky1, id1, bv, bi)) { bv = ky1; bi = id1; bs = sc1; }
         #pragma unroll
@@ -2763,8 +2770,11 @@ __global__ void __launch_bounds__(256) k_ncx_biased_router_topk(
 void launch_biased_router_topk(const float* router_logits, const float* router_biases, const ExpDesc* tab_layer,
                                const uint8_t* peer_own_layer, float cache_bias, int32_t* topk_ids, float* topk_weights,
                                int T, int E, int K, float routed_scale, cudaStream_t st) {
+    static const int keep = std::getenv("NCX_CACHE_BIAS_KEEP") ? std::max(0, std::min(16, std::atoi(std::getenv("NCX_CACHE_BIAS_KEEP")))) : 0;
+    static const bool said = (std::fprintf(stderr, "[ncx] cache_bias: the first %d of %d experts are never replaced\n", keep, K), true);
+    (void)said;
     k_ncx_biased_router_topk<<<T, 256, 0, st>>>(router_logits, router_biases, tab_layer, peer_own_layer,
-                                                cache_bias, topk_ids, topk_weights, E, K, routed_scale);
+                                                cache_bias, topk_ids, topk_weights, E, K, routed_scale, keep);
 }
 // Hot-selected-page VRAM cache/ring for --kv-resident (zero host sync, bit-exact)
 // ============================================================================
