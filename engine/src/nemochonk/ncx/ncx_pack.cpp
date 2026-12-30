@@ -856,6 +856,16 @@ bool Pack::open_gguf(std::string& err) {
         }
         used_strata_prior = true;
     }
+    if (const char* pf = std::getenv("NCX_PRIOR_FILE")) {  // measured routing prior: one float32 per expert (MoE layer major)
+        std::vector<float> v(experts.size() + 1);
+        FILE* f = std::fopen(pf, "rb");
+        const size_t got = f ? std::fread(v.data(), 4, v.size(), f) : 0;
+        if (f) std::fclose(f);
+        bool ok = got == experts.size();
+        for (size_t i = 0; ok && i < got; ++i) ok = v[i] >= 0.f && v[i] <= 1.f;
+        if (ok) for (size_t i = 0; i < got; ++i) experts[i].p_hit = v[i];
+        std::fprintf(stderr, "[ncx] NCX_PRIOR_FILE: %s\n", ok ? "measured routing prior loaded" : "NOT usable (missing, wrong size or values), built-in prior kept");
+    }
     std::fprintf(stderr, "[ncx] GGUF opened: %d blocks (%zu MoE x %d experts = %.2f GiB packed experts, routing prior: %s)\n",
                  n_blocks, moe_ids.size(), n_experts, sec_len[4] / 1073741824.0,
                  used_strata_prior ? "Strata 28x512" : "uniform fallback");
