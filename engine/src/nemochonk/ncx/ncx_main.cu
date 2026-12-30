@@ -202,6 +202,12 @@ static void ncx_mem_info(size_t* fb, size_t* tb) {
         if (av > *fb) *fb = std::min(av, *tb);
     }
 }
+static void ncx_mem_mark(const char* tag, size_t extra = 0) {  // NCX_MEM_LOG=1: used card memory at the load stages
+    static const bool on = std::getenv("NCX_MEM_LOG") != nullptr;
+    if (!on) return;
+    size_t f = 0, t = 0; ncx_mem_info(&f, &t);
+    std::fprintf(stderr, "[mem] %-22s used %8.1f MiB  (extra %.1f)\n", tag, (t - f) / 1048576.0, extra / 1048576.0);
+}
 
 static inline float bf2f_host(uint16_t b) {
     uint32_t u = (uint32_t)b << 16;
@@ -1195,6 +1201,8 @@ struct Engine {
         }
         void* p = nullptr;
         cudaError_t e = cudaMalloc(&p, n * sizeof(T));
+        static const bool mlog = std::getenv("NCX_MEM_LOG") != nullptr;
+        if (mlog) std::fprintf(stderr, "[alloc] %zu %s\n", n * sizeof(T), acct == &bytes_trunk ? "trunk" : acct == &bytes_state ? "state" : "other");
         if (e != cudaSuccess) {
             std::fprintf(stderr, "cudaMalloc %.2f MiB failed: %s\n", n * sizeof(T) / 1048576.0, cudaGetErrorString(e));
             std::exit(2);
@@ -2081,6 +2089,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     {
         size_t fb_init = 0, tb_init = 0;
         ncx_mem_info(&fb_init, &tb_init);
+        ncx_mem_mark("start (desktop + CUDA)");
         const double eff_budget_gib = vram_cap_gib > 0 ? std::min(vram_cap_gib, tb_init / 1073741824.0) : tb_init / 1073741824.0;
         int is_uma = 0;
         (void)cudaDeviceGetAttribute(&is_uma, cudaDevAttrIntegrated, 0);
@@ -2279,6 +2288,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
         size_t fb = 0, tb = 0;
         ncx_mem_info(&fb, &tb);
         used0 = tb - fb;  // CUDA context + cuBLAS handle
+        ncx_mem_mark("context ready");
     }
     ncx::set_gguf_iq_experts(pack.is_gguf);
 #if !defined(STRATA_USE_HIP)
@@ -2471,6 +2481,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     }
     pack.release_sec1();
     double t1 = now_s();
+    ncx_mem_mark("trunk + state", d_stage ? stage_cap : 0);
     std::fprintf(stderr, "[ncx] trunk uploaded: %.2f GiB in %.1fs\n", bytes_trunk / 1073741824.0, t1 - t0);
 
     // ---------------- scratch ----------------
@@ -2532,6 +2543,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
         c32_elems = (size_t)Tmax * TOPK * IDIM;
         d_c32 = xs.h;
     }
+    ncx_mem_mark("row buffers");
     {
         const char* ppe = std::getenv("NCX_PP_TRUNK");
         const char* ppx = std::getenv("NCX_PP_X16");
@@ -2559,6 +2571,7 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     if (Tmax > 8 && !acfg.wmma_gemm) d_wscratch = dalloc<bf16>(wscratch_elems);
     ncx::hip_iq_init_act_buf();
 #endif
+    ncx_mem_mark("prefill buffers", d_wscratch ? wscratch_elems * 2 : 0);
     d_tab = dalloc<ncx::ExpDesc>(NEXP);
     CK(cudaMallocHost(&h_cpidx_pin, (size_t)std::max(Tmax, pp_max) * TOPK * 4));
     CK(cudaMallocHost(&h_ids, (size_t)std::max(Tmax, pp_max) * TOPK * 4));
@@ -2572,7 +2585,9 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
     }
     (void)used0;
     if (d_stage) { CK(cudaFree(d_stage)); d_stage = nullptr; stage_cap = 0; }  // upload staging is not part of the steady footprint
+    ncx_mem_mark("before the experts", (size_t)((mtp_gib_plan + vision_gib_plan) * 1073741824.0));
     setup_experts();
+    ncx_mem_mark("after the experts", bytes_experts);
     reset();
     size_t fb = 0, tb = 0;
     ncx_mem_info(&fb, &tb);
