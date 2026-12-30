@@ -1098,11 +1098,17 @@ inline bool device_has_sm80(int dev) {
     return sm_cache[dev] >= 80;
 }
 
+static int g_iq_once = 0;          // set_iq_once: 64-pair weight-once kernels (ncx_iq_once.cuh)
+static int g_iq_tab_experts = 0;  // set_expert_tab_count: experts present in the table of the next launch (0 = unknown)
+#include "ncx_iq_once.cuh"
+
 template <int NT>
 inline void launch_iq_tc_chain(
     const ExpDesc* tab, const int* d_ids, const int* d_pairs, int np, int K10, float clamp_scale,
     ExpertScratch& sc, GroupedScratch& gs, int dev, cudaStream_t st) {
     const int gpc = 8 * NT;
+    const bool once = NT == 4 && g_iq_once && g_expert_mode == 0;
+    const int nexp = (once && g_iq_tab_experts > 0) ? std::min(g_iq_tab_experts, 512) : 512;
     const int need2 = 512 + (np + gpc - 1) / gpc;
     if (np > gs.cap || need2 > gs.cap2) {
         if (gs.order) { cudaFree(gs.order); cudaFree(gs.wl); cudaFree(gs.ng); }
@@ -1137,6 +1143,12 @@ inline void launch_iq_tc_chain(
     int* wl_e = gs.wl;
     int* wl_s = gs.wl + gs.cap2;
     int* wl_c = gs.wl + 2 * gs.cap2;
+    if (once) {
+        k_group_pairs_t<64><<<1, 1024, 0, st>>>(tab, d_ids, d_pairs, np, gs.order, wl_e, wl_s, wl_c, gs.ng);
+        k_iq_zq<<<g_cur_T, 192, 0, st>>>(sc.z, g_iq_zq[dev], g_iq_zd[dev]);
+        launch_iq_once<8, 256, 256, 4>(tab, gs.order, wl_e, wl_s, wl_c, gs.ng, nexp + np / 64, g_iq_zq[dev], g_iq_zd[dev], K10, clamp_scale, sc, dev, st);
+        return;
+    }
     k_group_pairs_t<8 * NT><<<1, 1024, 0, st>>>(tab, d_ids, d_pairs, np, gs.order, wl_e, wl_s, wl_c, gs.ng);
     k_iq_zq<<<g_cur_T, 192, 0, st>>>(sc.z, g_iq_zq[dev], g_iq_zd[dev]);
     if (g_expert_mode != 2) {

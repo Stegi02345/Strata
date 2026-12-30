@@ -946,6 +946,9 @@ bool launch_colw2_hip(int code, const ExpDesc* tab, const uint8_t* const* colw2_
 #else
 #include "ncx_iq_experts.cuh"
 void set_iq_dedup(bool on) { iqexp::g_iq_dedup_default = on ? 1 : 0; }
+void set_iq_once(bool on) { iqexp::g_iq_once = on ? 1 : 0; }
+bool iq_once_codes_ok(int c1, int c2) { return iqexp::iq_once_code(c1) && iqexp::iq_once_code(c2); }
+void set_expert_tab_count(int n) { iqexp::g_iq_tab_experts = n; }
 void prealloc_verify_scratch() { (void)iqexp::ensure_vbuf(); }
 #endif
 

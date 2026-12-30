@@ -749,6 +749,7 @@ struct Engine {
     std::vector<void*> pp_saved;
     struct PPEvict { int slot; int g; uint64_t last; };
     std::vector<PPEvict> pp_ev;
+    std::vector<int> pp_res_count;  // resident experts per MoE layer while a super batch runs
     uint8_t* pp_arena = nullptr;
     double pp_t_begin = 0, pp_t_end = 0;
     size_t pp_arena_bytes = 0;
@@ -2236,6 +2237,18 @@ bool Engine::load(const std::string& path, int ctx, int tmax) {
         used0 = tb - fb;  // CUDA context + cuBLAS handle
     }
     ncx::set_gguf_iq_experts(pack.is_gguf);
+#if !defined(STRATA_USE_HIP)
+    if (pack.is_gguf) {  // weight-once IQ prefill experts (ncx_iq_once.cuh): default where they were measured (sm_86); NCX_IQ_ONCE=1 selects them on any sm_80+ card, 0 the older chain
+        int maj = 0, mnr = 0;
+        cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, 0);
+        cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, 0);
+        const char* v = std::getenv("NCX_IQ_ONCE");
+        bool on = v ? (std::atoi(v) != 0 && maj >= 8) : (maj == 8 && mnr == 6);
+        for (const auto& x : pack.experts) if (!ncx::iq_once_codes_ok(x.c1, x.c2)) { on = false; break; }
+        ncx::set_iq_once(on);
+        std::fprintf(stderr, "[ncx] IQ prefill experts: %s\n", on ? "weight-once, 64 pairs per item" : "older chain");
+    }
+#endif
     if (pack.is_gguf && !std::getenv("NCX_W2P")) {
         // Measured across BW_BIG (5090), BW_SMALL (5060 Ti), ADA (4090), AMPERE (3090/3060), TURING (2080 Ti), VOLTA (V100):
         // W2P=2 wins for raw IQ experts (more CTAs/SM for LUT latency hiding); FULL 100% R4 overrides to W2P=4 in setup_experts().
@@ -4495,6 +4508,8 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
                 }
                 h_res[g] = d;
             }
+            pp_res_count.resize(n_moe);
+            pp_res_count[m] = NEXP - (int)off_e.size();
             pp_layer_g0[m] = (int)pp_stg_groups.size();
             for (size_t idx = 0; idx < off_e.size(); idx += (size_t)pf_half) {
                 const int gi = (int)pp_stg_groups.size();
@@ -5028,6 +5043,7 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
             ncx::set_gguf_iq_layer_codes(dm.c1, dm.c2);
         }
 #endif
+        ncx::set_expert_tab_count(std::max(1, pp_res_count.empty() ? NEXP : pp_res_count[(size_t)l.moe_slot]));
         const ncx::ExpDesc* d_tab_res = d_pp_res_tab + (size_t)l.moe_slot * NEXP;
         for (int c = 0; c < S; ++c) {
             const int off = chunks[(size_t)c].off;
@@ -5051,6 +5067,7 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
             while (next_stg <= gi) issue_stg();
             const int h = grp.half;
             CK(cudaStreamWaitEvent(st, ev_cp[h], 0));
+            ncx::set_expert_tab_count((int)grp.gs.size());
             const ncx::ExpDesc* d_tab_g = d_pp_stg_tabs + (size_t)gi * NEXP;
 #if !defined(STRATA_USE_HIP)
             if (d_pp_r4_stg && d_pp_r4_tabs && S >= 2 && grp.gs.size() <= pp_r4_cap_slots) {
@@ -5084,6 +5101,7 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
             CK(cudaEventRecord(ev_comp[h], st));
             issue_stg();  // inter-layer prefetch: immediately queues gi+2 (next group of this layer or layer l+1)
         }
+        ncx::set_expert_tab_count(0);
         if ((size_t)NEXP > off_cnt) tier.hits += (size_t)NEXP - off_cnt;
         pmark("super_stg");
         // B3 = up projection + shared expert + wide write for all S chunks
@@ -5473,7 +5491,9 @@ void Engine::pool_group(const std::vector<int>& experts, const std::vector<std::
     }
 #endif
     ncx::set_expert_rows(T);
+    ncx::set_expert_tab_count((int)experts.size());
     ncx::launch_expert_pairs(d_tab, d_topk_ids, d_pairs, npairs, TOPK, CLAMP, d_e8p, xs, st);
+    ncx::set_expert_tab_count(0);
 }
 
 void Engine::run_moe_pool(Layer& l, int T, int phase) {
