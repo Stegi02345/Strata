@@ -1096,6 +1096,9 @@ struct DeviceWorkspace {
     bool volta_tables_init = false;
     bool volta_v70_scratch_init = false;
     cudaStream_t stream = nullptr;
+    // Side branches for independent projections while a CUDA graph is being captured (created on first use).
+    cudaStream_t fork_stream[2] = {nullptr, nullptr};
+    CudaEventGuard ev_fork, ev_fork_kv, ev_fork_gate;
     CudaEventGuard ev_emb_h2d;
     CudaEventGuard ev_tok_h2d;
     cublasHandle_t cublas = nullptr;
@@ -1287,6 +1290,7 @@ struct DeviceWorkspace {
         if (cublas) { cublasDestroy(cublas); cublas = nullptr; }
         if (copy_out_stream) { cudaStreamDestroy(copy_out_stream); copy_out_stream = nullptr; }
         if (copy_in_stream) { cudaStreamDestroy(copy_in_stream); copy_in_stream = nullptr; }
+        for (cudaStream_t& fs : fork_stream) { if (fs) { cudaStreamDestroy(fs); fs = nullptr; } }
         if (stream) { cudaStreamDestroy(stream); stream = nullptr; }
         alloc_bytes = 0;
     }
@@ -2176,6 +2180,50 @@ struct GlimmerEngine::Impl {
         }
     }
 
+    bool graph_capturing = false; // true while a CUDA graph body is being captured
+
+    void prepare_graph_fork(DeviceWorkspace& w, cudaStream_t stream) {
+        if (!flags.graph_fork || w.sm_major != 8 || w.sm_minor != 6 || model.num_gpus != 1 || stream != w.stream || w.ev_fork_gate) return;
+        for (cudaStream_t& fs : w.fork_stream) GLIMMER_CUDA_CHECK(cudaStreamCreateWithFlags(&fs, cudaStreamNonBlocking));
+        w.ev_fork.create(w.dev, cudaEventDisableTiming);
+        w.ev_fork_kv.create(w.dev, cudaEventDisableTiming);
+        w.ev_fork_gate.create(w.dev, cudaEventDisableTiming);
+    }
+
+    // One-token graphs only. Every branch has its own output, and none may use the shared split-K scratch (see fork_qkvg).
+    bool can_fork_qkvg(const DeviceWorkspace& w, const GlimmerLayerWeights& lw, int T) const {
+        const auto plain = [](const GpuMatrix& m) {
+            return m.d_ptr == nullptr || (!m.packed && !m.nvfp4_prepacked && m.nvfp4_scale == 1.0f && !is_float_qtype(m.qtype));
+        };
+        return graph_capturing && T == 1 && w.ev_fork_gate && w.q8_1_valid && !prof_ops_active &&
+               plain(lw.wq) && plain(lw.wk) && plain(lw.wv) && plain(lw.wkv) && plain(lw.wgate);
+    }
+
+    // Q, K/V and gate read the same Q8_1 input and do not depend on each other. As graph branches they overlap, and the gate also
+    // overlaps with the attention itself. The caller joins ev_fork_gate before it reads attn_gate.
+    void fork_qkvg(DeviceWorkspace& w, const GlimmerLayerWeights& lw, bool kv_stacked, int T) {
+        struct Restore {
+            DeviceWorkspace& w; cudaStream_t s; size_t floats;
+            ~Restore() { w.stream = s; w.kv_part_o_floats = floats; }
+        } keep{w, w.stream, w.kv_part_o_floats};
+        w.kv_part_o_floats = 0; // forces the paths without shared scratch
+        GLIMMER_CUDA_CHECK(cudaEventRecord(w.ev_fork.get(), keep.s));
+        for (cudaStream_t fs : w.fork_stream) GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(fs, w.ev_fork.get(), 0));
+        project(w, lw.wq, w.x_norm, w.q, T, true);
+        w.stream = w.fork_stream[0];
+        if (kv_stacked) {
+            project(w, lw.wkv, w.x_norm, w.k, T, true);
+        } else {
+            project(w, lw.wk, w.x_norm, w.k, T, true);
+            project(w, lw.wv, w.x_norm, w.v, T, true);
+        }
+        GLIMMER_CUDA_CHECK(cudaEventRecord(w.ev_fork_kv.get(), w.stream));
+        w.stream = w.fork_stream[1];
+        project(w, lw.wgate, w.x_norm, w.attn_gate, T, true);
+        GLIMMER_CUDA_CHECK(cudaEventRecord(w.ev_fork_gate.get(), w.stream));
+        GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(keep.s, w.ev_fork_kv.get(), 0));
+    }
+
     int graph_retry_wait = 0;     // steps until the next capture attempt after a low-VRAM skip
     bool graph_skip_logged = false;
 
@@ -2216,10 +2264,14 @@ struct GlimmerEngine::Impl {
             }
 #endif
             cudaGraph_t g = nullptr;
+            prepare_graph_fork(ws[dev], stream);
             if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                graph_capturing = true;
                 try {
                     body();
+                    graph_capturing = false;
                 } catch (...) {
+                    graph_capturing = false;
                     cudaStreamEndCapture(stream, &g);
                     if (g) cudaGraphDestroy(g);
                     throw;
@@ -6841,6 +6893,7 @@ struct GlimmerEngine::Impl {
             // Q, K+V (stacked Q8_0 or split), Gate projections.
             prof_op_cat = 0;
             const bool reuse_in_q8 = w.q8_1_valid;
+            bool gate_forked = false;
             if (allow_tc16(w) && T >= 4 && T <= 64 &&
                 lw.wq.sm86_tiled_kind == tiled86::kQ4K && lw.wgate.sm86_tiled_kind == tiled86::kQ4K &&
                 ((kv_stacked && lw.wkv.sm86_tiled_kind == tiled86::kQ4K) ||
@@ -6929,6 +6982,9 @@ struct GlimmerEngine::Impl {
                     op_stats[0].ms += ms; op_stats[0].calls += ncalls; op_stats[0].bytes += btot;
                     qtype_stats[12].ms += ms; qtype_stats[12].calls += ncalls; qtype_stats[12].bytes += btot;
                 }
+            } else if (can_fork_qkvg(w, lw, T)) {
+                fork_qkvg(w, lw, kv_stacked, T);
+                gate_forked = true;
             } else if (allow_tc16(w) && T >= 4 && T <= 32 &&
                 !w.sm120_w2.supports_decode(lw.wq.qtype, T, lw.wq.n_out, lw.wq.n_in, lw.wq.d_ptr) &&
                 lw.wq.sm86_tiled_kind == tiled86::kNone && lw.wk.sm86_tiled_kind == tiled86::kNone &&
@@ -7040,6 +7096,7 @@ struct GlimmerEngine::Impl {
             const bool time_attn = prof_ops_active && ev_op0 && w.dev == 0 && T == prof_op_t_filter;
             if (time_attn) cudaEventRecord(ev_op0.get(), w.stream);
             run_solo_attention(w, l, lw, T, use_rope, sw_win, kv_cap, lkv, lfmt, kv_stacked, attn_scale);
+            if (gate_forked) GLIMMER_CUDA_CHECK(cudaStreamWaitEvent(w.stream, w.ev_fork_gate.get(), 0));
 
             const bool sm120_handles_wo =
                 w.sm120_w2.available() && !lw.wo.packed && !lw.wo.nvfp4_prepacked &&
