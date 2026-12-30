@@ -4953,16 +4953,32 @@ __device__ __forceinline__ void block_extract_top64(
     if (aligned4) {
         const int n4 = vocab >> 2;
         const float4* lr4 = reinterpret_cast<const float4*>(lr);
-        for (int base = 0; base < n4; base += 256) {
-            const int i4 = base + tid;
-            const float4 v4 = (i4 < n4)
-                ? __ldg(lr4 + i4)
-                : make_float4(-INFINITY, -INFINITY, -INFINITY, -INFINITY);
-            const int id0 = i4 << 2;
-            feed_val(v4.x, id0);
-            feed_val(v4.y, id0 + 1);
-            feed_val(v4.z, id0 + 2);
-            feed_val(v4.w, id0 + 3);
+        // Load a group of float4 per thread at once and look closer only if one of them can still enter the list.
+        // The list is a total order (score, then id), so skipping values below thresh does not change the result.
+        constexpr int kGroup = 8;
+        for (int base = 0; base < n4; base += 256 * kGroup) {
+            float hi = -INFINITY;
+#pragma unroll
+            for (int g = 0; g < kGroup; ++g) {
+                const int i4 = base + g * 256 + tid;
+                if (i4 < n4) {
+                    const float4 v4 = __ldg(lr4 + i4);
+                    hi = fmaxf(hi, fmaxf(fmaxf(v4.x, v4.y), fmaxf(v4.z, v4.w))); // fmaxf ignores NaN like feed_val does
+                }
+            }
+            if (__ballot_sync(0xffffffffu, hi >= thresh) == 0u) continue;
+#pragma unroll 1
+            for (int g = 0; g < kGroup; ++g) {
+                const int i4 = base + g * 256 + tid;
+                const float4 v4 = (i4 < n4)
+                    ? __ldg(lr4 + i4)
+                    : make_float4(-INFINITY, -INFINITY, -INFINITY, -INFINITY);
+                const int id0 = i4 << 2;
+                feed_val(v4.x, id0);
+                feed_val(v4.y, id0 + 1);
+                feed_val(v4.z, id0 + 2);
+                feed_val(v4.w, id0 + 3);
+            }
         }
     } else {
         for (int base = 0; base < vocab; base += 256) {
