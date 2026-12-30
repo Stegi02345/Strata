@@ -6451,8 +6451,9 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     };
     int took = -1;
     promo_resume = false;
-    if (multi && opt(32)) {
     const bool multi = phase == 3 && T == 1 && use_cpu && async_promo && missing.empty() && cpu_list.size() >= 2 && (!dm_cur || dm_group);
+    // NCX_OPT 134217728: only while no background copy is under way, the taken expert would wait behind it on the copy stream
+    if (multi && opt(32) && (!opt(134217728) || cudaStreamQuery(stc) == cudaSuccess)) {
         bool any = false;
         for (int e : cpu_list) {
             const size_t g = (size_t)(base_g + e);
