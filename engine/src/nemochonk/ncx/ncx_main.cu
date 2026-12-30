@@ -1718,7 +1718,10 @@ struct Engine {
         float* wsc = reinterpret_cast<float*>(wq + sc_off);
         if (!w.raw) ncx::launch_dense_col_q8_64(w.col, wq, wsc, st);
         else ncx::launch_decode_iq_to_q8_64(w.code, w.raw, w.N, w.K, wq, wsc, st);
-        ncx::launch_pp_gemm_bf16(wq, wsc, x, M, w.N, w.K, false, act, CLAMP, y, st);
+        for (int r0 = 0; r0 < M; r0 += step) {  // PR 12342: never more rows than the workspace holds (--tmax < 128)
+            const int mc = std::min(step, M - r0);
+            ncx::launch_pp_gemm_bf16(wq, wsc, x + (size_t)r0 * w.K, mc, w.N, w.K, false, act, CLAMP, y + (size_t)r0 * w.N, st);
+        }
         return true;
 #endif
     }
