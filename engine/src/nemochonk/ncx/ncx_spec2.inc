@@ -407,7 +407,9 @@ struct Spec2 {
         const double q = bin_q(lb[b], look_prior(b), 4.0);
         int k = 0;
         const double r = best_k(*this, q, avail, 0.0, cfg.max_t - 1, k);
-        if (k > 0 && r > plain_rate * (1.0 + cfg.margin)) {
+        // Measured with 82K tokens: windows of 2..5 tokens cost more than the same tokens one by one (every row brings its own missing experts), only long drafts pay.
+        static const int min_k = std::getenv("NCX_SPEC_MINK") ? std::atoi(std::getenv("NCX_SPEC_MINK")) : 5;
+        if (k >= std::max(1, min_k) && r > plain_rate * (1.0 + cfg.margin)) {
             c.src = 1; c.bin = b; c.match_len = L; c.rate = r;
             c.toks.assign(H.begin() + end + 1, H.begin() + end + 1 + k);
         }
