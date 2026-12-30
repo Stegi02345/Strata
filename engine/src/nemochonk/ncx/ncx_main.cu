@@ -3772,6 +3772,7 @@ void Engine::setup_experts() {
         if (thr > 0) {
             const size_t cpu_t = (size_t)std::max(1, std::min(Tmax, 8));  // CPU experts only run on decode_like (T <= 8): saves ~60 MiB VRAM vs sizing to Tmax=2048
             cpool.reset(new ncx::NcxCpuExpertPool(thr, pack.e8p));
+            cpool->set_opt(opt(65536), opt(131072));  // also for the calibration runs below
             h_lat.assign(cpu_t * LAT, 0);
             h_zf.assign(cpu_t * LAT, 0.f);
             h_ycpu.assign(cpu_t * TOPK * LAT, 0.f);
@@ -6180,6 +6181,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         }
         cpool->submit(cjobs.data(), (int)cjobs.size());
         ++ab_bat;
+        cpool->set_opt(opt(65536), opt(131072));  // NCX_OPT 65536 = W2 of a single expert in two halves, 131072 = IQ2 signs without table
     }
     if (phase == 3 && decode_like) {
         kcopy = kcopy_opt && !cpool;

@@ -54,6 +54,10 @@ public:
     // grouped and run through multi-RHS kernels that decode each weight once (default on; env NCX_CPU_GROUP=0 off).
     // Not used in int8 mode.
     void set_grouping(bool on);
+    // split: W2 in two column halves, so that its first half starts when the first half of W1 is done (default on; batches of one
+    // expert, AVX2 IQ kernels only; bit-identical results). sgn_vec: IQ2_XXS / IQ2_XS signs computed
+    // instead of loaded from a table (default on, bit-identical). Both take effect at the next submit().
+    void set_opt(bool split, bool sgn_vec);
 
     struct Impl;
 private:

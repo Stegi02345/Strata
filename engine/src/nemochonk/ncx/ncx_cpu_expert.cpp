@@ -238,6 +238,11 @@ struct NcxCpuExpertPool::Impl {
     std::vector<float> a_buf;                      // [n][4096]
     std::unique_ptr<std::atomic<int>[]> p1_left;   // per job
     int p1_cap = 0;
+    // split W2 (batch of one expert; no gain from two on, there the wait is short): columns 0..2047 need only W1 rows 0..2047.
+    // The right half of a row block goes on from the float sums of the left half (st_buf).
+    bool split_on = true, split = false, sgn_vec = true;
+    std::atomic<int> half_left[2], lo_open[P2_ITEMS / 2];  // W1 items left per half (+1: input not ready); left half of a row block not done
+    std::vector<float> st_buf;                             // [768][8]
 
     // int8 activation mode (S2_E8P / S3_K kernels that take QAct)
     RowsDotQFn qdot = nullptr;
@@ -279,7 +284,35 @@ struct NcxCpuExpertPool::Impl {
     static bool pre_code(int c) { return c >= iq_cpu_first() && c <= 40; }
     void quant_w2(int u) {
         const int j = mem[(size_t)ustart[(size_t)u]];
-        if (pre && ulen[(size_t)u] == 1 && pre_code(jobs[j].c2)) iq_quant_avx2(a_buf.data() + (size_t)j * W1_ROWS, W2_COLS, pq(j, 1));
+        if (pre && ulen[(size_t)u] == 1 && pre_code(jobs[j].c2)) {
+            iq_quant_avx2(a_buf.data() + (size_t)j * W1_ROWS, W2_COLS, pq(j, 1));
+            if (trace) { Tr& t = tr[tid()]; t.g8 += W2_COLS / 8; t.z8 += iq_zero8_avx2(pq(j, 1), W2_COLS >> 8, &t.a8); }
+        }
+    }
+    void wait_zero(std::atomic<int>& a) {
+        if (a.load(std::memory_order_acquire) == 0) return;
+        const double t = trace ? us_now() : 0;
+        for (unsigned w = 0; a.load(std::memory_order_acquire) != 0;) wait_backoff(w);
+        if (trace) { const double d = us_now() - t; tr[tid()].wt += d; tr[tid()].b2 -= d; }
+    }
+    void split_item(int it) {
+        const NcxCpuExpertJob& jb = jobs[0];
+        if (it < i1) {
+            const int h = it * 2 / i1;
+            w1_blocks(0, it * m1, m1);
+            if (half_left[h].fetch_sub(1, std::memory_order_acq_rel) == 2) {  // last W1 item of this half: prepare its W2 input, then open it
+                uint8_t* q = pq(0, 1) + (size_t)h * iq_quant_bytes(W2_COLS / 2);
+                iq_quant_avx2(a_buf.data() + h * (W1_ROWS / 2), W2_COLS / 2, q);
+                if (trace) { Tr& t = tr[tid()]; t.g8 += W2_COLS / 16; t.z8 += iq_zero8_avx2(q, W2_COLS >> 9, &t.a8); }
+                half_left[h].store(0, std::memory_order_release);
+            }
+            return;
+        }
+        const int nb = i2 / 2, h = (it - i1) / nb, b = (it - i1) % nb, nr = P2_BLK * m2, r0 = b * nr;  // all left halves first
+        wait_zero(half_left[h]);
+        if (h) wait_zero(lo_open[b]);
+        rows_dot_iq_half_avx2(jb.c2, jb.w2_ptr ? jb.w2_ptr : jb.slab + jb.w2off, W2_COLS, r0, nr, pq(0, 1), jb.y + r0, h, st_buf.data() + r0 * 8);
+        if (!h) lo_open[b].store(0, std::memory_order_release);
     }
     void w1_blocks(int u, int b, int nb) {
         const int M = ulen[(size_t)u];
@@ -347,6 +380,7 @@ struct NcxCpuExpertPool::Impl {
             w2_rows(it, 0, W2_ROWS);
             return;
         }
+        if (split) { split_item(it); return; }
         const int n1 = nu * i1;
         if (it < n1) {
             const int u = it / i1, b = it % i1;
@@ -416,11 +450,12 @@ struct NcxCpuExpertPool::Impl {
     std::chrono::steady_clock::time_point t_sub{}, t_done{};
     // NCX_CPU_TRACE=1: where the time of a batch goes (diagnostics)
     bool trace = std::getenv("NCX_CPU_TRACE") != nullptr;
-    struct alignas(64) Tr { double first = 0, last = 0, b1 = 0, b2 = 0, wt = 0; int items = 0; };
+    struct alignas(64) Tr { double first = 0, last = 0, b1 = 0, b2 = 0, wt = 0; int items = 0; long g8 = 0, a8 = 0, z8 = 0; };
     Tr tr[64];
     double tr_open = 0, tr_join = 0;
     struct Agg { long n = 0; double open = 0, start = 0, startmax = 0, thr = 0, b1 = 0, b2 = 0, wt = 0, join = 0, end = 0, tail = 0; } ag[5];
     long tr_all = 0;
+    double g8 = 0, a8 = 0, z8 = 0;  // W2 inputs in groups of 8: all, in 32-blocks that are not skipped, all-zero ones among the latter
     static double us_now() { return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
     static int& tid() { static thread_local int t = 0; return t; }
     struct Cod { long n = 0; double b1 = 0, b2 = 0; std::vector<float> v; } cod[64][64];
@@ -435,6 +470,7 @@ struct NcxCpuExpertPool::Impl {
     void trace_done(double t0) {
         if (nu == 1) { Cod& q = cod[jobs[0].c1 & 63][jobs[0].c2 & 63]; ++q.n; for (int i = 0; i < nthreads; ++i) { q.b1 += tr[i].b1; q.b2 += tr[i].b2; } double w = 0; for (int i = 0; i < nthreads; ++i) w += tr[i].b2; q.v.push_back((float)w); }
         if ((tr_all & 15) == 0) { mhz += clock_mhz(); ++mhz_n; }
+        for (int i = 0; i < nthreads; ++i) { g8 += tr[i].g8; a8 += tr[i].a8; z8 += tr[i].z8; }
         Agg& a = ag[std::min(4, nu)];
         double end = 0, first_end = 1e30, smax = 0; int th = 0;
         for (int i = 0; i < nthreads; ++i) if (tr[i].items) {
@@ -450,6 +486,7 @@ struct NcxCpuExpertPool::Impl {
         }
         if (tr_all % 2000 == 0) {
             std::fprintf(stderr, "[cpu-trace] host core %.0f MHz\n", mhz / mhz_n);
+            if (a8 > 0) std::fprintf(stderr, "[cpu-zero8] W2 input: %.1f %% of the groups of 8 in skipped 32-blocks, %.1f %% of the others all zero\n", 100 * (1 - a8 / g8), 100 * z8 / a8);
             for (int a1 = 0; a1 < 64; ++a1) for (int a2 = 0; a2 < 64; ++a2) if (cod[a1][a2].n)
                 std::fprintf(stderr, "[cpu-codec] %d/%d n %ld core-us W1 %.0f W2 %.0f  W2 p10 %.0f median %.0f p90 %.0f max %.0f\n", a1, a2, cod[a1][a2].n, cod[a1][a2].b1 / cod[a1][a2].n, cod[a1][a2].b2 / cod[a1][a2].n,
                     pct(cod[a1][a2].v, .1), pct(cod[a1][a2].v, .5), pct(cod[a1][a2].v, .9), pct(cod[a1][a2].v, 1));
@@ -531,6 +568,7 @@ bool NcxCpuExpertPool::set_int8(bool on) {
 }
 bool NcxCpuExpertPool::int8() const { return p_->use_q; }
 void NcxCpuExpertPool::set_grouping(bool on) { p_->group = on; }
+void NcxCpuExpertPool::set_opt(bool split, bool sgn_vec) { p_->split_on = split; p_->sgn_vec = sgn_vec; }
 
 void NcxCpuExpertPool::submit(const NcxCpuExpertJob* jobs, int n) {
     Impl& I = *p_;
@@ -627,8 +665,10 @@ void NcxCpuExpertPool::submit(const NcxCpuExpertJob* jobs, int n) {
         }
     }
     I.pre = false;
+    I.split = false;
 #if defined(NCX_CPUX_HAVE_X86)
     static const bool qonce = !std::getenv("NCX_CPU_QONCE") || std::atoi(std::getenv("NCX_CPU_QONCE")) != 0;
+    iq_sgn_vec = I.sgn_vec;
     if (qonce && I.dot == rows_dot_avx2 && iq_cpu_fast() && !I.use_q) {
         I.pre = true;
         I.pq1 = iq_quant_bytes(W1_COLS); I.pq2 = iq_quant_bytes(W2_COLS);
@@ -637,6 +677,13 @@ void NcxCpuExpertPool::submit(const NcxCpuExpertJob* jobs, int n) {
         if (!I.whole) for (int u = 0; u < nu; ++u) {
             const int j = I.mem[(size_t)I.ustart[(size_t)u]];
             if (I.ulen[(size_t)u] == 1 && Impl::pre_code(jobs[j].c1)) iq_quant_avx2(I.x1[(size_t)j], W1_COLS, I.pq(j, 0));
+        }
+        if (I.split_on && !I.whole && n == 1 && Impl::pre_code(jobs[0].c2) && jobs[0].c2 <= DC_IQ4_XS) {
+            I.split = true;
+            I.m2 *= 2;  // same number of W2 items: twice the rows, half the columns
+            for (auto& a : I.half_left) a.store(I.i1 / 2 + 1, std::memory_order_relaxed);
+            for (auto& a : I.lo_open) a.store(1, std::memory_order_relaxed);
+            I.st_buf.resize(W2_ROWS * 8);
         }
     }
 #endif

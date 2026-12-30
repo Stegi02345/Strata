@@ -11,6 +11,7 @@
 #include <cmath>
 
 namespace ncx::cpux {
+bool iq_sgn_vec = true;
 namespace {
 
 inline float h2f_avx2(uint16_t h) {
@@ -107,19 +108,39 @@ inline __m256i load4x64(const void* a, const void* b, const void* c, const void*
     const __m128i hi = _mm_castpd_si128(_mm_loadh_pd(_mm_castsi128_pd(_mm_loadl_epi64((const __m128i*)c)), (const double*)d));
     return _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1);
 }
+// One half of the superblocks of each row (split W2 in ncx_cpu_expert.cpp). The first half leaves the eight float sums of every row in st, the second half goes on
+// from there: same additions in the same order as the whole row, so the results are bit-identical.
+struct WholeIq {
+    static int first(int) { return 0; }
+    static int last(int nsb) { return nsb; }
+    static size_t pf(size_t) { return 2048; }  // prefetch distance in bytes
+    static __m256 begin(int) { return _mm256_setzero_ps(); }
+    static void end(int i, __m256 acc, float* out) { out[i] = hsum8_ps(acc); }
+};
+struct HalfIq {
+    float* st;  // [nrows][8]
+    int half;
+    int first(int nsb) const { return half ? nsb / 2 : 0; }
+    int last(int nsb) const { return half ? nsb : nsb / 2; }
+    static size_t pf(size_t rowb) { return 2 * rowb; }
+    __m256 begin(int i) const { return half ? _mm256_loadu_ps(st + i * 8) : _mm256_setzero_ps(); }
+    void end(int i, __m256 acc, float* out) const { if (half) out[i] = hsum8_ps(acc); else _mm256_storeu_ps(st + i * 8, acc); }
+};
 struct Iq1mTab { int16_t sc[64][16]; int16_t c[1024][4]; constexpr Iq1mTab() : sc{}, c{} {
     for (int k = 0; k < 64; ++k) { int s0 = 2 * (k & 7) + 1, s1 = 2 * (k >> 3) + 1;
         for (int l = 0; l < 8; ++l) { sc[k][l] = (int16_t)(s0 * 8); sc[k][l + 8] = (int16_t)(s1 * 8); }
         for (int g = 0; g < 16; ++g) { c[g * 64 + k][0] = (int16_t)(s0 * ((g & 1) ? 9 : 7)); c[g * 64 + k][1] = (int16_t)(s0 * ((g & 2) ? 9 : 7));
             c[g * 64 + k][2] = (int16_t)(s1 * ((g & 4) ? 9 : 7)); c[g * 64 + k][3] = (int16_t)(s1 * ((g & 8) ? 9 : 7)); } } } };
 static constexpr Iq1mTab kIq1m{};
-inline void rows_iq1m_1_avx2(const uint8_t* base, int nsb, int r0, int nrows, const Q8KBlk* qx, float* out) {
-    const size_t rowb = (size_t)nsb * 56u; const __m256i one8 = _mm256_set1_epi8(1);
+template <class H = WholeIq>
+inline void rows_iq1m_1_avx2(const uint8_t* base, int nsb, int r0, int nrows, const Q8KBlk* qx, float* out, H hf = {}) {
+    const size_t rowb = (size_t)nsb * 56u, pf = hf.pf(rowb); const __m256i one8 = _mm256_set1_epi8(1);
+    const int s0 = hf.first(nsb), s1 = hf.last(nsb);
     for (int i = 0; i < nrows; ++i) {
-        const uint8_t* rowp = base + (size_t)(r0 + i) * rowb; __m256 accf = _mm256_setzero_ps();
-        for (int s = 0; s < nsb; ++s) {
+        const uint8_t* rowp = base + (size_t)(r0 + i) * rowb; __m256 accf = hf.begin(i);
+        for (int s = s0; s < s1; ++s) {
             const uint8_t nz = qx[s].nz32; if (!nz) continue;
-            const uint8_t* sb = rowp + (size_t)s * 56u; _mm_prefetch((const char*)(sb + 2048), _MM_HINT_T0);
+            const uint8_t* sb = rowp + (size_t)s * 56u; _mm_prefetch((const char*)(sb + pf), _MM_HINT_T0);
             const uint64_t scq = iq_u64(sb + 48);
             const uint16_t db = (uint16_t)(((scq >> 12) & 0xF) | ((scq >> 24) & 0xF0) | ((scq >> 36) & 0xF00) | ((scq >> 48) & 0xF000));
             __m256i acc = _mm256_setzero_si256(); __m128i bias = _mm_setzero_si128();
@@ -138,7 +159,7 @@ inline void rows_iq1m_1_avx2(const uint8_t* base, int nsb, int r0, int nrows, co
             accf = _mm256_fmadd_ps(_mm256_set1_ps(scf), _mm256_cvtepi32_ps(acc), accf);
             accf = _mm256_sub_ps(accf, _mm256_setr_ps(scf * (float)b, 0, 0, 0, 0, 0, 0, 0));
         }
-        out[i] = hsum8_ps(accf);
+        hf.end(i, accf, out);
     }
 }
 // IQ1_S, one token: same integers and same float order as rows_iq1s_m_avx2<1>
@@ -146,13 +167,15 @@ struct Iq1sTab { int16_t sc[8][16]; int16_t c[16][4]; constexpr Iq1sTab() : sc{}
     for (int k = 0; k < 8; ++k) for (int l = 0; l < 16; ++l) sc[k][l] = (int16_t)((2 * k + 1) * 8);
     for (int k = 0; k < 16; ++k) for (int l = 0; l < 4; ++l) c[k][l] = (int16_t)((2 * (k & 7) + 1) * ((k & 8) ? 9 : 7)); } };
 static constexpr Iq1sTab kIq1s{};
-inline void rows_iq1s_1_avx2(const uint8_t* base, int nsb, int r0, int nrows, const Q8KBlk* qx, float* out) {
-    const size_t rowb = (size_t)nsb * 50u; const __m256i one8 = _mm256_set1_epi8(1);
+template <class H = WholeIq>
+inline void rows_iq1s_1_avx2(const uint8_t* base, int nsb, int r0, int nrows, const Q8KBlk* qx, float* out, H hf = {}) {
+    const size_t rowb = (size_t)nsb * 50u, pf = hf.pf(rowb); const __m256i one8 = _mm256_set1_epi8(1);
+    const int s0 = hf.first(nsb), s1 = hf.last(nsb);
     for (int i = 0; i < nrows; ++i) {
-        const uint8_t* rowp = base + (size_t)(r0 + i) * rowb; __m256 accf = _mm256_setzero_ps();
-        for (int s = 0; s < nsb; ++s) {
+        const uint8_t* rowp = base + (size_t)(r0 + i) * rowb; __m256 accf = hf.begin(i);
+        for (int s = s0; s < s1; ++s) {
             const uint8_t nz = qx[s].nz32; if (!nz) continue;
-            const uint8_t* sb = rowp + (size_t)s * 50u; _mm_prefetch((const char*)(sb + 2048), _MM_HINT_T0);
+            const uint8_t* sb = rowp + (size_t)s * 50u; _mm_prefetch((const char*)(sb + pf), _MM_HINT_T0);
             __m256i acc = _mm256_setzero_si256(); __m128i bias = _mm_setzero_si128();
             for (int ib = 0; ib < 8; ++ib) {
                 if (!(nz & (1u << ib))) continue;
@@ -167,7 +190,7 @@ inline void rows_iq1s_1_avx2(const uint8_t* base, int nsb, int r0, int nrows, co
             accf = _mm256_fmadd_ps(_mm256_set1_ps(scf), _mm256_cvtepi32_ps(acc), accf);
             accf = _mm256_sub_ps(accf, _mm256_setr_ps(scf * (float)b, 0, 0, 0, 0, 0, 0, 0));
         }
-        out[i] = hsum8_ps(accf);
+        hf.end(i, accf, out);
     }
 }
 // 32 sign bits from 4 bytes at p -> 32 bytes of -1 (bit set) / +1
@@ -189,6 +212,18 @@ inline void grid_indices_avx2(const uint8_t* q, uint64_t hi, uint16_t* sp) {
     _mm_storeu_si128(reinterpret_cast<__m128i*>(sp),
                      _mm_unpacklo_epi8(_mm_cvtsi64_si128(static_cast<long long>(iq_u64(q))),
                                        _mm_cvtsi64_si128(static_cast<long long>(hi))));
+}
+
+// four 7-bit sign fields, one per 64-bit lane (higher bits ignored), + even parity in bit 7 -> 32 bytes -1 / +1; same as four kEvenSignsIq.vec loads
+inline __m256i even_sgn(__m256i v) {
+    v = _mm256_and_si256(v, _mm256_set1_epi64x(127));
+    const __m256i f = _mm256_and_si256(_mm256_xor_si256(v, _mm256_srli_epi64(v, 4)), _mm256_set1_epi64x(15));
+    const __m256i par = _mm256_shuffle_epi8(_mm256_setr_epi8(0, -128, -128, 0, -128, 0, 0, -128, -128, 0, 0, -128, 0, -128, -128, 0,
+                                                             0, -128, -128, 0, -128, 0, 0, -128, -128, 0, 0, -128, 0, -128, -128, 0), f);
+    const __m256i b = _mm256_shuffle_epi8(_mm256_or_si256(v, par), _mm256_setr_epi8(0, 0, 0, 0, 0, 0, 0, 0, 8, 8, 8, 8, 8, 8, 8, 8,
+                                                                                    0, 0, 0, 0, 0, 0, 0, 0, 8, 8, 8, 8, 8, 8, 8, 8));
+    const __m256i sel = _mm256_set1_epi64x(static_cast<long long>(0x8040201008040201ull));
+    return _mm256_or_si256(_mm256_cmpeq_epi8(_mm256_and_si256(b, sel), sel), _mm256_set1_epi8(1));
 }
 
 // Per-format 32-weight decoder (ib = 0..7 in a 256-weight superblock) -> unsigned mag g, sign vector {-1,+1} sgn, int16 scale sc
@@ -214,6 +249,31 @@ template <> struct IqDec32Avx2<DC_IQ2_XS> {
         std::memcpy(v, sb + 2 + ib * 8, 8);
         g = load4x64(&iqtab::iq2xs_grid[v[0] & 511], &iqtab::iq2xs_grid[v[1] & 511], &iqtab::iq2xs_grid[v[2] & 511], &iqtab::iq2xs_grid[v[3] & 511]);
         sgn = load4x64(&kEvenSignsIq.vec[v[0] >> 9], &kEvenSignsIq.vec[v[1] >> 9], &kEvenSignsIq.vec[v[2] >> 9], &kEvenSignsIq.vec[v[3] >> 9]);
+        sc = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(kScaleVecsIq.s16[sb[66 + ib]]));
+    }
+};
+
+// SV + code: signs from even_sgn() instead of the table
+constexpr int SV = 256;
+template <> struct IqDec32Avx2<SV + DC_IQ2_XXS> {
+    static constexpr int SBB = 66;
+    static constexpr float K = 0.125f;
+    static inline void decode(const uint8_t* sb, int ib, __m256i& g, __m256i& sgn, __m256i& sc) {
+        const uint8_t* q = sb + 2 + ib * 8;
+        const uint32_t w0 = iq_u32(q), w1 = iq_u32(q + 4);
+        g = load4x64(&iqtab::iq2xxs_grid[w0 & 255], &iqtab::iq2xxs_grid[(w0 >> 8) & 255], &iqtab::iq2xxs_grid[(w0 >> 16) & 255], &iqtab::iq2xxs_grid[w0 >> 24]);
+        sgn = even_sgn(_mm256_srlv_epi64(_mm256_set1_epi64x(w1), _mm256_setr_epi64x(0, 7, 14, 21)));
+        sc = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(kScaleVecsIq.s32[w1 >> 28]));
+    }
+};
+template <> struct IqDec32Avx2<SV + DC_IQ2_XS> {
+    static constexpr int SBB = 74;
+    static constexpr float K = 0.125f;
+    static inline void decode(const uint8_t* sb, int ib, __m256i& g, __m256i& sgn, __m256i& sc) {
+        uint16_t v[4];
+        std::memcpy(v, sb + 2 + ib * 8, 8);
+        g = load4x64(&iqtab::iq2xs_grid[v[0] & 511], &iqtab::iq2xs_grid[v[1] & 511], &iqtab::iq2xs_grid[v[2] & 511], &iqtab::iq2xs_grid[v[3] & 511]);
+        sgn = even_sgn(_mm256_srli_epi64(_mm256_cvtepu16_epi64(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(sb + 2 + ib * 8))), 9));
         sc = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(kScaleVecsIq.s16[sb[66 + ib]]));
     }
 };
@@ -288,23 +348,24 @@ template <int CODE, int M>
 void rows_iq_std_m_avx2(const uint8_t* base, int nsb, int r0, int nrows, const Q8KBlk* const* qx, float* const* outs);
 
 // P21: 2-row unrolled M=1 fast path sharing L1 activation loads across two output rows (100% bit-exact with 1-row)
-template <int CODE>
-void rows_iq_std_r2_avx2(const uint8_t* base, int nsb, int r0, int nrows, const Q8KBlk* qx0, float* out0) {
+template <int CODE, class H = WholeIq>
+void rows_iq_std_r2_avx2(const uint8_t* base, int nsb, int r0, int nrows, const Q8KBlk* qx0, float* out0, H hf = {}) {  // hf: nrows must be even
     using Dec = IqDec32Avx2<CODE>;
-    const size_t rowb = static_cast<size_t>(nsb) * Dec::SBB;
+    const size_t rowb = static_cast<size_t>(nsb) * Dec::SBB, pf = hf.pf(rowb);
+    const int s0 = hf.first(nsb), s1 = hf.last(nsb);
     int i = 0;
     for (; i + 1 < nrows; i += 2) {
         const uint8_t* rowp0 = base + static_cast<size_t>(r0 + i) * rowb;
         const uint8_t* rowp1 = rowp0 + rowb;
-        __m256 accf0 = _mm256_setzero_ps();
-        __m256 accf1 = _mm256_setzero_ps();
-        for (int s = 0; s < nsb; ++s) {
+        __m256 accf0 = hf.begin(i);
+        __m256 accf1 = hf.begin(i + 1);
+        for (int s = s0; s < s1; ++s) {
             const uint8_t nz = qx0[s].nz32;
             if (!nz) continue;
             const uint8_t* sb0 = rowp0 + static_cast<size_t>(s) * Dec::SBB;
             const uint8_t* sb1 = rowp1 + static_cast<size_t>(s) * Dec::SBB;
-            _mm_prefetch(reinterpret_cast<const char*>(sb0 + 2048), _MM_HINT_T0);
-            _mm_prefetch(reinterpret_cast<const char*>(sb1 + 2048), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(sb0 + pf), _MM_HINT_T0);
+            _mm_prefetch(reinterpret_cast<const char*>(sb1 + pf), _MM_HINT_T0);
             __m256i acci0 = _mm256_setzero_si256();
             __m256i acci1 = _mm256_setzero_si256();
             for (int ib = 0; ib < 8; ++ib) {
@@ -320,8 +381,8 @@ void rows_iq_std_r2_avx2(const uint8_t* base, int nsb, int r0, int nrows, const 
             accf0 = _mm256_fmadd_ps(_mm256_set1_ps(h2f_avx2(iq_u16(sb0)) * xd), _mm256_cvtepi32_ps(acci0), accf0);
             accf1 = _mm256_fmadd_ps(_mm256_set1_ps(h2f_avx2(iq_u16(sb1)) * xd), _mm256_cvtepi32_ps(acci1), accf1);
         }
-        out0[i + 0] = hsum8_ps(accf0);
-        out0[i + 1] = hsum8_ps(accf1);
+        hf.end(i, accf0, out0);
+        hf.end(i + 1, accf1, out0);
     }
     if (i < nrows) {
         const Q8KBlk* qp[1] = {qx0};
@@ -571,12 +632,16 @@ void rows_q80_m_avx2(const uint8_t* base, int nsb, int r0, int nrows, const Q8KB
     }
 }
 
+inline int sv_code(int code) { return iq_sgn_vec && (code == DC_IQ2_XXS || code == DC_IQ2_XS) ? SV + code : code; }
+
 template <int M>
 void dispatch_iq_m_avx2(int code, const uint8_t* base, int nsb, int r0, int nrows, const Q8KBlk* const* qx, float* const* outs) {
     if constexpr (M == 1) {
-        switch (code) {
+        switch (sv_code(code)) {
             case DC_IQ1_S: rows_iq1s_1_avx2(base, nsb, r0, nrows, qx[0], outs[0]); return;
             case DC_IQ1_M: rows_iq1m_1_avx2(base, nsb, r0, nrows, qx[0], outs[0]); return;
+            case SV + DC_IQ2_XXS: rows_iq_std_r2_avx2<SV + DC_IQ2_XXS>(base, nsb, r0, nrows, qx[0], outs[0]); return;
+            case SV + DC_IQ2_XS:  rows_iq_std_r2_avx2<SV + DC_IQ2_XS>(base, nsb, r0, nrows, qx[0], outs[0]); return;
             case DC_IQ2_XXS: rows_iq_std_r2_avx2<DC_IQ2_XXS>(base, nsb, r0, nrows, qx[0], outs[0]); return;
             case DC_IQ2_XS:  rows_iq_std_r2_avx2<DC_IQ2_XS>(base, nsb, r0, nrows, qx[0], outs[0]); return;
             case DC_IQ2_S:   rows_iq_std_r2_avx2<DC_IQ2_S>(base, nsb, r0, nrows, qx[0], outs[0]); return;
@@ -619,6 +684,31 @@ void rows_dot_iq_pre_avx2(int code, const uint8_t* base, int K, int r0, int nrow
     const Q8KBlk* qp[1] = {static_cast<const Q8KBlk*>(qx)};
     float* op[1] = {out};
     dispatch_iq_m_avx2<1>(code, base, K >> 8, r0, nrows, qp, op);
+}
+
+void rows_dot_iq_half_avx2(int code, const uint8_t* base, int K, int r0, int nrows, const void* qx, float* out, int half, float* st) {
+    const Q8KBlk* q = static_cast<const Q8KBlk*>(qx);
+    const HalfIq hf{st, half};
+    const int nsb = K >> 8;
+    switch (sv_code(code)) {
+        case DC_IQ1_S:   rows_iq1s_1_avx2(base, nsb, r0, nrows, q, out, hf); break;
+        case DC_IQ1_M:   rows_iq1m_1_avx2(base, nsb, r0, nrows, q, out, hf); break;
+        case SV + DC_IQ2_XXS: rows_iq_std_r2_avx2<SV + DC_IQ2_XXS>(base, nsb, r0, nrows, q, out, hf); break;
+        case SV + DC_IQ2_XS:  rows_iq_std_r2_avx2<SV + DC_IQ2_XS>(base, nsb, r0, nrows, q, out, hf); break;
+        case DC_IQ2_XXS: rows_iq_std_r2_avx2<DC_IQ2_XXS>(base, nsb, r0, nrows, q, out, hf); break;
+        case DC_IQ2_XS:  rows_iq_std_r2_avx2<DC_IQ2_XS>(base, nsb, r0, nrows, q, out, hf); break;
+        case DC_IQ2_S:   rows_iq_std_r2_avx2<DC_IQ2_S>(base, nsb, r0, nrows, q, out, hf); break;
+        case DC_IQ3_XXS: rows_iq_std_r2_avx2<DC_IQ3_XXS>(base, nsb, r0, nrows, q, out, hf); break;
+        case DC_IQ3_S:   rows_iq_std_r2_avx2<DC_IQ3_S>(base, nsb, r0, nrows, q, out, hf); break;
+        case DC_IQ4_XS:  rows_iq_std_r2_avx2<DC_IQ4_XS>(base, nsb, r0, nrows, q, out, hf); break;
+        default: break;
+    }
+}
+long iq_zero8_avx2(const void* qx, int nsb, long* act8) {
+    const Q8KBlk* q = static_cast<const Q8KBlk*>(qx);
+    long z = 0;
+    for (int s = 0; s < nsb; ++s) for (int g = 0; g < 32; ++g) if (q[s].nz32 >> (g >> 2) & 1) { ++*act8; z += iq_u64((const uint8_t*)q[s].qs + g * 8) == 0; }
+    return z;
 }
 
 void rows_dot_iq_m_avx2_fast(int code, const uint8_t* base, int K, int r0, int nrows, const float* const* xs, int M, float* const* outs) {
