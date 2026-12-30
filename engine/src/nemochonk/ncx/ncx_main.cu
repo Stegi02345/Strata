@@ -1105,7 +1105,7 @@ struct Engine {
     // sp-pp-trunk: tokens per WY-prefill call. The call costs ~0.15 ms of mostly launch / latency per 32-token chunk batch, so a 64-token workspace made a
     // 2048-token chunk 32 calls per GDP layer (20% of the 4090 prefill); a bigger workspace (9.3 MB per 32 tokens) cuts the calls. NCX_WY_SUB=<tokens> overrides.
     int wy_sub() const {
-        const int default_cap = (arch_ready && arch.vram_bytes <= (size_t)(8.5 * 1073741824.0)) ? 256 : 512;
+        const int default_cap = (arch_ready && arch.vram_bytes <= (size_t)(8.5 * 1073741824.0)) ? 256 : (arch_ready && arch.vram_bytes <= (size_t)(12.5 * 1073741824.0)) ? 64 : 512;  // 12 GB: 80 more expert slots, the same prefill rate
         const int cap = std::getenv("NCX_WY_SUB") ? std::atoi(std::getenv("NCX_WY_SUB")) : default_cap;
         const int t = ((std::max(Tmax, 1) + 31) / 32) * 32;
         return std::max(64, std::min(t, ((cap + 31) / 32) * 32));
