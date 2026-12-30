@@ -314,4 +314,23 @@ void launch_kv_hot_fetch(const int32_t* d_topk_in, int32_t* d_topk_out, int n_in
                          int32_t* d_tok_to_slot, int32_t* d_slot_tok, uint32_t* d_slot_epoch,
                          int32_t* d_miss_tok, int32_t* d_miss_slot, KvHotCacheMeta* d_meta,
                          int res_cells, int sink_slots, cudaStream_t st);
+// Ampere, one row (ncx_dsa_sm86.cuh); false = not this card / format, nothing launched
+struct DsaProj {
+    int wq_code, wo_code;
+    const uint8_t *wq, *wo;
+    const __nv_bfloat16 *wk, *wv, *idx_wk, *kn_w, *kn_b, *idx_wq, *idx_wp, *qn_w, *qn_b, *x;
+    __nv_bfloat16 *q, *kc, *vc, *ikc, *idx_k, *idx_q, *idx_w;  // kc, vc, ikc: start of the caches; idx_k: scratch
+    int pos;
+    float eps;
+};
+bool launch_norm_sm86(const float* streams, const float* rp, const __nv_bfloat16* nw, __nv_bfloat16* out, float eps, cudaStream_t st);  // also quantises out into the trunk slot of st
+bool launch_gdp_in_sm86(const int* codes, const uint8_t* const* raws, const int* ns, const __nv_bfloat16* wd, int nd, const __nv_bfloat16* wb, int nb,
+                        const __nv_bfloat16* x, int K, __nv_bfloat16* dst, cudaStream_t st);  // x already quantised by launch_norm_sm86
+bool launch_gdp_step_sm86(const __nv_bfloat16* in, const __nv_bfloat16* cw, __nv_bfloat16* qs, __nv_bfloat16* ks, __nv_bfloat16* vs, const float* A_log, const float* dt,
+                          float* ssm, const __nv_bfloat16* onw, __nv_bfloat16* out, float lo, float eps, cudaStream_t st);
+bool launch_dsa_proj_sm86(const DsaProj& a, cudaStream_t st);  // x already quantised; also appends k, v and the index key to the caches
+bool launch_dsa_topk_sm86(const __nv_bfloat16* q, const __nv_bfloat16* w, const __nv_bfloat16* keys, float* scores, int32_t* out, int kv, int topk, cudaStream_t st);
+void launch_dsa_attn_sm86(const __nv_bfloat16* q, const __nv_bfloat16* kc, const __nv_bfloat16* vc, const int32_t* sparse, int len, float* po, float* pm,
+                          __nv_bfloat16* out, cudaStream_t st);  // leaves out quantised for launch_dsa_out_sm86
+void launch_dsa_out_sm86(const uint8_t* wo, __nv_bfloat16* y, float* streams, const float* wp, const float* rp, cudaStream_t st);
 }  // namespace ncx

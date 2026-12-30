@@ -1920,6 +1920,7 @@ void launch_topk_det(const float* scores, int stride, int32_t* topk_out, int pos
 #include "ncx_gdp_prefill.cuh"
 #include "ncx_dsa_prefill.cuh"
 #include "ncx_topk_par.cuh"
+#include "ncx_dsa_sm86.cuh"  // Ampere: DSA layer, stream norm and GDP step of one row
 
 namespace ncx {
 

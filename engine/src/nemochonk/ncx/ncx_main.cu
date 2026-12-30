@@ -2276,6 +2276,9 @@ struct Engine {
     void forward(const int* ids, int T);
     void run_gdp(Layer& l, int T, bool skip_wo = false);  // skip_wo: stop before the output projection (the caller fuses it with the residual write)
     void run_dsa(Dsa& d, int p0, int T, bool skip_wo = false);
+    bool nq = false;     // NCX_OPT 1048576: d_normed (one row) also lies quantised in the trunk slot
+    bool dsa_oq = false;  // the same for d_dsa_o
+    int dsa_sub = std::getenv("NCX_DSA_SUB") ? std::atoi(std::getenv("NCX_DSA_SUB")) : 255;  // diagnostics: parts of bit 1048576: 1 norm, 2 GDP input, 4 GDP step, 8 DSA layer
     void logits(int row0, int n);
     void reset();
 };
@@ -6754,6 +6757,12 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
         if (g.split_in) {
             static const bool gdp6_on = (!std::getenv("NCX_HIP_GDP6") || std::atoi(std::getenv("NCX_HIP_GDP6")) != 0) &&
                                         (!std::getenv("NCX_HIP_IQ") || std::atoi(std::getenv("NCX_HIP_IQ")) != 0);
+            if (nq && (dsa_sub & 2) && T == 1 && gdp6_on && g.w_in_parts[4].bf && g.w_in_parts[5].bf) {
+                const int codes[4] = {g.w_in_parts[0].code, g.w_in_parts[1].code, g.w_in_parts[2].code, g.w_in_parts[3].code};
+                const uint8_t* raws[4] = {g.w_in_parts[0].raw, g.w_in_parts[1].raw, g.w_in_parts[2].raw, g.w_in_parts[3].raw};
+                const int ns[4] = {DQ, DK, DV, DG};
+                if (ncx::launch_gdp_in_sm86(codes, raws, ns, g.w_in_parts[4].bf, DD, g.w_in_parts[5].bf, DB, d_normed, H, dst, st)) return;
+            }
             if (gdp6_on && !(sm120_iq_single_on && (T == 1 || T == 4 || T == 8)) && T <= 8 && g.w_in_parts[0].is_iq() && g.w_in_parts[1].is_iq() && g.w_in_parts[2].is_iq() &&
                 g.w_in_parts[3].is_iq() && g.w_in_parts[4].bf && g.w_in_parts[5].bf) {
                 const int codes[4] = {g.w_in_parts[0].code, g.w_in_parts[1].code, g.w_in_parts[2].code, g.w_in_parts[3].code};
@@ -6851,6 +6860,7 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
 #if !defined(STRATA_USE_HIP)
     if (gdp_fuse && T == 1 && !rec && !sub_cb && GDP_QK == 128 && GDP_V == 64 && GDP_HH == 3 && (((uintptr_t)g.ssm & 15u) == 0u) &&
         (((uintptr_t)pq | (uintptr_t)pk | (uintptr_t)pv | (uintptr_t)pg | (uintptr_t)d_gdp_onorm) & 3u) == 0u) {
+        if (!(opt(1048576) && (dsa_sub & 4) && ncx::launch_gdp_step_sm86(pq, g.conv_w, g.q_conv, g.k_conv, g.v_conv, g.A_log, g.dt_bias, g.ssm, g.o_norm, d_gdp_onorm, -1e30f, EPS, st)))
         nc_gdp_t1_fused(pq, g.q_conv, g.conv_w, pk, g.k_conv, g.conv_w + (size_t)DQ * 4, pv, g.v_conv, g.conv_w + (size_t)(DQ + DK) * 4, pd, pb, g.A_log,
                         g.dt_bias, g.ssm, pg, g.o_norm, d_gdp_onorm, GDP_HEADS, -1e30f, EPS, st);
         pmark("g_fused");
@@ -6881,6 +6891,24 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
 }
 
 void Engine::run_dsa(Dsa& d, int p0, int T, bool skip_wo) {
+    dsa_oq = false;
+    if (nq && (dsa_sub & 8) && T == 1 && kv_type == NcKvType::BF16 && !sm120_kv_planar && !sm120_idx_on && !kv_stream_on && !sub_cb && d_split_o && d_split_ml && split_slots_cap >= 32 &&
+        ncx::launch_dsa_proj_sm86({d.wq.code, d.wo.code, d.wq.raw, d.wo.raw, d.wk, d.wv, d.idx_wk, d.kn_w, d.kn_b, d.idx_wq_b, d.idx_wp, d.qn_w, d.qn_b, d_normed,
+                                   d_dsa_q, (bf16*)d.kc, (bf16*)d.vc, d.ikc, d_idx_k, d_idx_q, d_idx_w, p0, DSA_EPS}, st)) {
+        const int kv = p0 + 1;
+        const bool sp = kv > DSA_TOPK;
+        // up to 4096 keys the two launches of the old search are not slower than the four new ones
+        if (sp && !(kv > 4096 && ncx::launch_dsa_topk_sm86(d_idx_q, d_idx_w, d.ikc, d_idx_scores, d_idx_topk, kv, DSA_TOPK, st))) {
+            nc_dsa_indexer_topk(d_idx_q, d_idx_w, d.ikc, d_idx_scores, d_idx_topk, p0, 1, IDX_HEADS, IDX_HD, DSA_TOPK, st, d_idx_topk_scratch, false, true);
+            ncx::launch_topk_det_fast(d_idx_scores, kv, d_idx_topk, p0, 1, DSA_TOPK, st);
+        }
+        pmark("dsa_idx");
+        ncx::launch_dsa_attn_sm86(d_dsa_q, (const bf16*)d.kc, (const bf16*)d.vc, sp ? d_idx_topk : nullptr, sp ? DSA_TOPK : kv, d_split_o, d_split_ml, d_dsa_o, st);
+        pmark("dsa_mqa");
+        dsa_oq = true;
+        if (!skip_wo) qlin(d.wo, d_dsa_o, T, d_mixer);
+        return;
+    }
     qlin(d.wq, d_normed, T, d_dsa_q);
     bf16_linear(d_normed, d.wk, d_dsa_k, T, ATT_HD, H);
     bf16_linear(d_normed, d.wv, d_dsa_v, T, ATT_HD, H);
@@ -7193,9 +7221,11 @@ void Engine::forward(const int* ids, int T) {
     bool ffn_in_ready = false;
     auto mixer_body = [&](Layer& l, bool fuse_ffn_read) {
         if ((dbgp & 4) && l.mixer == 1) return;
-        if (!normed_ready) nc_wide_read_rmsnorm(d_streams, l.a_read, l.attn_norm, d_normed, T, H, R, EPS, st, pack.is_gguf, nullptr);
+        nq = !normed_ready && T == 1 && opt(1048576) && (dsa_sub & 1) && pack.is_gguf && ncx::launch_norm_sm86(d_streams, l.a_read, l.attn_norm, d_normed, EPS, st);
+        if (!normed_ready && !nq) nc_wide_read_rmsnorm(d_streams, l.a_read, l.attn_norm, d_normed, T, H, R, EPS, st, pack.is_gguf, nullptr);
         if (l.mixer == 1) run_gdp(l, T, true);
         else run_dsa(l.dsa, pos, T, true);
+        nq = false;
         if (rd_wait) CK(cudaStreamWaitEvent(st, ev_rd, 0));  // the routed branch has finished reading the streams
         const QLin& wo = (l.mixer == 1) ? l.gdp.wo : l.dsa.wo;
         bf16* m_in = (bf16*)(l.mixer == 1 ? d_gdp_onorm : d_dsa_o);
@@ -7207,6 +7237,8 @@ void Engine::forward(const int* ids, int T) {
         } else if (use_wstep && l.ffn == 0) {
             qlin(wo, m_in, T, d_mixer);
             pw = {d_mixer, nullptr, l.a_write, l.a_ret};
+        } else if (l.mixer == 2 && dsa_oq) {
+            ncx::launch_dsa_out_sm86(wo.raw, d_mixer, d_streams, l.a_write, l.a_ret, st);
         } else {
             qlin_write(wo, m_in, T, false, l.a_write, l.a_ret, d_mixer, nullptr);
         }
