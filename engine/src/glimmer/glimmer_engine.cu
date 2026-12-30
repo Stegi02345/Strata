@@ -8106,7 +8106,10 @@ struct GlimmerEngine::Impl {
                         dl.wffn_down.d_ptr, w.ffn_q8_1, w.branch, w.kv_part_o, w.kv_part_o_floats,
                         I, H, M, w.stream);
                 } else {
-                    d_ok = amp86::launch_amp86_tc(dl.wffn_down.qtype, dl.wffn_down.d_ptr, w.ffn_q8_1, w.branch, I, H, M, w.stream, tc16_bm_mode) ||
+                    d_ok = tiled86::is_inplace_tiled(dl.wffn_down.sm86_tiled_kind)
+                         ? tiled86::launch_tiled_tc(dl.wffn_down.sm86_tiled_kind, dl.wffn_down.d_ptr, w.ffn_q8_1, w.branch,
+                                                    w.kv_part_o, w.kv_part_o_floats, I, H, M, w.stream, w.sm_count)
+                         : amp86::launch_amp86_tc(dl.wffn_down.qtype, dl.wffn_down.d_ptr, w.ffn_q8_1, w.branch, I, H, M, w.stream, tc16_bm_mode) ||
                            glimmer_tc16_dispatch(dl.wffn_down.qtype, dl.wffn_down.d_ptr, w.ffn_q8_1, w.branch, I, H, M, tc16_bm_mode, w.stream) ||
                            glimmer_gemv_q8_1(dl.wffn_down.qtype, dl.wffn_down.d_ptr, w.ffn_q8_1, w.branch, I, H, M, w.stream);
                 }
