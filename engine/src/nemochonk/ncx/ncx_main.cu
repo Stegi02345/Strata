@@ -8231,6 +8231,10 @@ int main(int argc, char** argv) {
             CK(cudaMemcpy(row.data(), e.d_logits, VOCAB * 4, cudaMemcpyDeviceToHost));
         }
         int last = (int)(std::max_element(row.begin(), row.end()) - row.begin());
+        auto fnv = [](const void* p, size_t n) { uint64_t h = 1469598103934665603ull; for (size_t i = 0; i < n; ++i) h = (h ^ ((const uint8_t*)p)[i]) * 1099511628211ull; return h; };
+        std::fprintf(stderr, "[bench] logits after the prefill: hash %016llx, first token %d\n", (unsigned long long)fnv(row.data(), VOCAB * 4), last);
+        std::vector<int> out_ids;
+        double t_part = now_s();
         e.tier.hits = e.tier.misses = e.tier.fetch_bytes = e.tier.ssd_reads = 0;
         e.pacc.clear();
         e.hp_sync = e.hp_logic = 0;
@@ -8239,8 +8243,12 @@ int main(int argc, char** argv) {
             e.forward(&last, 1);
             e.logits(0, 1);
             last = e.argmax_row0();
+            out_ids.push_back(last);
+            if ((g + 1) % 64 == 0) { std::fprintf(stderr, "[bench]   tokens %d-%d: %.1f tok/s, hit rate so far %.3f\n", g - 63, g, 64.0 / (now_s() - t_part), (double)e.tier.hits / (double)(e.tier.hits + e.tier.misses)); t_part = now_s(); }
         }
         double dt = now_s() - t0, hit = 0;
+        { std::string s; for (int t : out_ids) s += std::to_string(t) + " "; std::fprintf(stderr, "[ids] %s\n", s.c_str()); }
+        std::fprintf(stderr, "[bench] %zu greedy tokens: hash %016llx\n", out_ids.size(), (unsigned long long)fnv(out_ids.data(), out_ids.size() * 4));
         e.pprint(gen);
         stats_now(hit);
         std::fprintf(stderr, "[bench] decode %d tokens: %.2fs = %.2f tok/s (expert hit rate %.3f, fetched %.2f GiB, SSD reads %llu)\n", gen, dt, gen / dt, hit,
@@ -8261,6 +8269,42 @@ int main(int argc, char** argv) {
         res += buf;
         std::printf("%s\n", res.c_str());
         if (!out.empty()) { std::ofstream fo(out); fo << res << "\n"; }
+        return 0;
+    }
+    if (cmd == "nll") {
+        // nll --prompts pairs.json : entries alternate prompt / answer; the answer is fed one token at a time (decode path) and scored: quality of lossy decode switches
+        std::ifstream f(prompts, std::ios::binary);
+        std::stringstream ss;
+        ss << f.rdbuf();
+        std::string txt = ss.str(), err;
+        ncx::Json j;
+        if (!ncx::json_parse(txt.data(), txt.size(), j, err)) { std::fprintf(stderr, "prompts: %s\n", err.c_str()); return 1; }
+        std::vector<float> row(VOCAB);
+        for (size_t p = 0; p + 1 < j.arr.size(); p += 2) {
+            std::vector<int> a, b;
+            for (auto& v : j.arr[p].get("ids")->arr) a.push_back((int)v.i64());
+            for (auto& v : j.arr[p + 1].get("ids")->arr) b.push_back((int)v.i64());
+            e.reset();
+            e.prefill_prompt(a.data(), (int)a.size(), tmax, true);
+            e.pp_end();
+            e.tier.hits = e.tier.misses = 0;
+            double sum = 0;
+            int top = 0;
+            std::string per;
+            for (size_t i = 0; i < b.size(); ++i) {
+                CK(cudaMemcpy(row.data(), e.d_logits, VOCAB * 4, cudaMemcpyDeviceToHost));
+                const float mx = *std::max_element(row.begin(), row.end());
+                double z = 0;
+                for (float v : row) z += std::exp((double)(v - mx));
+                const double nll = std::log(z) - (double)(row[(size_t)b[i]] - mx);
+                sum += nll;
+                top += row[(size_t)b[i]] == mx;
+                per += std::to_string(nll) + " ";
+                if (i + 1 < b.size()) { e.forward(&b[i], 1); e.logits(0, 1); }
+            }
+            std::printf("[nll] %zu tokens %zu sum %.4f top1 %d hit %.3f | %s\n", p / 2, b.size(), sum, top, (double)e.tier.hits / (double)std::max<uint64_t>(1, e.tier.hits + e.tier.misses), per.c_str());
+            std::fflush(stdout);
+        }
         return 0;
     }
     if (cmd == "gen") {
