@@ -6179,9 +6179,10 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             ++tier.cpu_expert_calls;
             ++tier.misses;
         }
-        cpool->submit(cjobs.data(), (int)cjobs.size());
         ++ab_bat;
+        const bool cpu_gate = phase == 3 && decode_like && fs_gate && cpu_mapped && T <= 8 && opt(2);
         cpool->set_opt(opt(65536), opt(131072));  // NCX_OPT 65536 = W2 of a single expert in two halves, 131072 = IQ2 signs without table
+        cpool->submit(cjobs.data(), (int)cjobs.size(), cpu_gate ? (volatile uint32_t*)(fs_host + 16) : nullptr, fs_gate_seq + 1);
     }
     if (phase == 3 && decode_like) {
         kcopy = kcopy_opt && !cpool;

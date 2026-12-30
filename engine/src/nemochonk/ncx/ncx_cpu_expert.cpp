@@ -228,6 +228,9 @@ struct NcxCpuExpertPool::Impl {
     alignas(64) std::atomic<uint32_t> wake_gen{0};
     std::atomic<int> sleepers{0};
     std::atomic<bool> stop{false};
+    volatile uint32_t* gate = nullptr;
+    uint32_t gate_seq = 0;
+    alignas(64) std::atomic<int> fin{0};
     alignas(64) std::atomic<int> done{0};
 
     // batch (stable while its generation runs)
@@ -417,6 +420,7 @@ struct NcxCpuExpertPool::Impl {
                 t.last = us_now();
                 (it < nu * i1 ? t.b1 : t.b2) += t.last - a;
             } else do_item(it);
+            if (gate && fin.fetch_add(1, std::memory_order_acq_rel) + 1 == total_items) { std::atomic_thread_fence(std::memory_order_seq_cst); *gate = gate_seq; }
             done.fetch_add(1, std::memory_order_release);
         }
     }
@@ -570,9 +574,11 @@ bool NcxCpuExpertPool::int8() const { return p_->use_q; }
 void NcxCpuExpertPool::set_grouping(bool on) { p_->group = on; }
 void NcxCpuExpertPool::set_opt(bool split, bool sgn_vec) { p_->split_on = split; p_->sgn_vec = sgn_vec; }
 
-void NcxCpuExpertPool::submit(const NcxCpuExpertJob* jobs, int n) {
+void NcxCpuExpertPool::submit(const NcxCpuExpertJob* jobs, int n, volatile uint32_t* gate, uint32_t gate_seq) {
     Impl& I = *p_;
     if (I.pending) I.finish();
+    I.gate = gate; I.gate_seq = gate_seq;
+    I.fin.store(0, std::memory_order_relaxed);
     if (n <= 0) return;
     static const bool pinned = (pin_core(0), true); (void)pinned;
     I.t_sub = std::chrono::steady_clock::now();

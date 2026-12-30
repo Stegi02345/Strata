@@ -37,7 +37,8 @@ public:
     // Asynchronous form: submit() starts the batch on the worker threads and returns at once (the caller can queue GPU
     // work meanwhile); wait() joins in and returns when every y is written. jobs[] and all buffers must stay valid
     // until wait(). A new submit()/run() first completes a pending batch. run() == submit() + wait().
-    void submit(const NcxCpuExpertJob* jobs, int n);
+    // gate / gate_seq: the thread that finishes the last item writes gate_seq there (a kernel on the card waits for it), before the batch counts as done.
+    void submit(const NcxCpuExpertJob* jobs, int n, volatile uint32_t* gate = nullptr, uint32_t gate_seq = 0);
     void wait();
     int threads() const;
     double last_batch_us() const;  // submit -> last item done of the batch waited for last (diagnostics)
