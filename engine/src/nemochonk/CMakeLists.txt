@@ -266,7 +266,7 @@ target_link_libraries(ncx_cpuexp PUBLIC Threads::Threads)
 if(_nc_is_x86)
   target_compile_definitions(ncx_cpuexp PRIVATE NCX_CPUX_HAVE_X86=1)
   if(MSVC)
-    set_source_files_properties(ncx/ncx_cpu_expert_avx2.cpp ncx/ncx_cpu_expert_avx2q.cpp ncx/ncx_cpu_expert_iq_avx2.cpp ncx/ncx_cpu_expert_iq_avx2_fast.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    set_source_files_properties(ncx/ncx_cpu_expert_avx2.cpp ncx/ncx_cpu_expert_avx2q.cpp ncx/ncx_cpu_expert_iq_avx2.cpp ncx/ncx_cpu_expert_iq_avx2_fast.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2;/QIntel-jcc-erratum")
     set_source_files_properties(ncx/ncx_cpu_expert_avx512.cpp ncx/ncx_cpu_expert_avx512vnni.cpp ncx/ncx_cpu_expert_iq_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
   else()
     set_source_files_properties(ncx/ncx_cpu_expert_avx512vnni.cpp PROPERTIES
