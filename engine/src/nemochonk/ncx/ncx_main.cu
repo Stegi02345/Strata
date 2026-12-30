@@ -6450,7 +6450,8 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             }
         }
     };
-    int took = -1;
+    int took = -1, took_scr = -1;
+    static const int scr_min = std::getenv("NCX_SCR_MIN") ? std::max(2, std::atoi(std::getenv("NCX_SCR_MIN"))) : 0;
     promo_resume = false;
     const bool multi = phase == 3 && T == 1 && use_cpu && async_promo && missing.empty() && cpu_list.size() >= 2 && (!dm_cur || dm_group);
     // NCX_OPT 134217728: only while no background copy is under way, the taken expert would wait behind it on the copy stream
@@ -6464,6 +6465,20 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             protect_init();
             took = enqueue_async_promos(l, cpu_list, protect, true);
             if (took >= 0) cpu_list.erase(std::find(cpu_list.begin(), cpu_list.end(), took));
+        }
+        // NCX_SCR_MIN: none is worth a slot, but the copy stream is idle: run the smallest one on the card from a scratch slot, it is not kept
+        if (took < 0 && scr_min > 0 && (int)cpu_list.size() >= scr_min && tier.nscratch > 0) {
+            for (int e : cpu_list) {
+                const size_t g = (size_t)(base_g + e);
+                if (source_home((int)g) == HOME_PINNED && by_e[(size_t)e].size() == 1 && (took < 0 || pack.experts[g].bytes < pack.experts[(size_t)(base_g + took)].bytes)) took = e;
+            }
+            if (took >= 0) {
+                took_scr = tier.nhot;
+                cpu_list.erase(std::find(cpu_list.begin(), cpu_list.end(), took));
+                tier.res[(size_t)(base_g + took)] = took_scr; tier.slot_g[(size_t)took_scr] = base_g + took;
+                static bool said = false;
+                if (!said) { said = true; std::fprintf(stderr, "[ncx] missing experts: one of several runs on the card from a scratch slot (NCX_SCR_MIN, from %d missing)\n", scr_min); }
+            }
         }
     }
     static const bool ht_took = std::getenv("NCX_HT") != nullptr;
@@ -6625,6 +6640,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             ++mi;
         }
         if (!pp.grp.empty() && !kcopy) CK(cudaEventRecord(ev_copy, sf));
+        if (took_scr >= 0) pp.tmp_scratch.push_back(took_scr);  // released after its launch
         if (took >= 0) pp.grp.push_back(took);  // ev_copy is already recorded behind its copy (missing is empty here)
         kcopy = false;
         // Enqueue async background promotions for hot CPU-computed misses AFTER ev_copy so they never stall phase 2!
