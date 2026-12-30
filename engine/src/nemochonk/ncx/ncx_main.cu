@@ -1157,6 +1157,7 @@ struct Engine {
     std::vector<cudaEvent_t> pev;
     std::vector<std::string> ptag;
     size_t pn = 0;
+    std::map<std::string, long> pcnt;
     std::vector<std::pair<std::string, double>> pacc;
     bool err_trace = std::getenv("NCX_ERR_TRACE") != nullptr;
     double hp_sync = 0, hp_logic = 0;  // host seconds in the per-layer pool sync (GPU work + D2H wait) and in the pool bookkeeping/copy issue (NCX_PROF)
@@ -1167,6 +1168,7 @@ struct Engine {
             if (e != cudaSuccess) std::fprintf(stderr, "[ncx] runtime error before mark '%s' (pos %d): %s\n", tag, pos, cudaGetErrorString(e));
         }
         if (!prof) return;
+        if (!std::strcmp(tag, "x_combine")) tag = pp.cjobs.empty() ? "wait_hit" : (pp.cjobs.size() == 1 ? "wait_miss1" : (pp.cjobs.size() == 2 ? "wait_miss2" : "wait_miss3+"));
         if (pev.size() <= pn) { cudaEvent_t e; CK(cudaEventCreate(&e)); pev.push_back(e); ptag.emplace_back(); }
         CK(cudaEventRecord(pev[pn], st));
         ptag[pn] = tag;
@@ -1179,6 +1181,7 @@ struct Engine {
             float ms = 0;
             CK(cudaEventElapsedTime(&ms, pev[i - 1], pev[i]));
             bool f = false;
+            ++pcnt[ptag[i]];
             for (auto& a : pacc) if (a.first == ptag[i]) { a.second += ms; f = true; break; }
             if (!f) pacc.emplace_back(ptag[i], (double)ms);
         }
@@ -1188,7 +1191,7 @@ struct Engine {
         if (!prof) return;
         double tot = 0;
         for (auto& a : pacc) tot += a.second;
-        for (auto& a : pacc) std::fprintf(stderr, "[prof] %-14s %8.3f ms/token (%4.1f%%)\n", a.first.c_str(), a.second / ntok, 100.0 * a.second / tot);
+        for (auto& a : pacc) std::fprintf(stderr, "[prof] %-14s %8.3f ms/token (%4.1f%%) %7.1f us x %.2f\n", a.first.c_str(), a.second / ntok, 100.0 * a.second / tot, 1e3 * a.second / std::max(1l, pcnt[a.first]), (double)pcnt[a.first] / ntok);
         std::fprintf(stderr, "[prof] total GPU-timed %.3f ms/token\n", tot / ntok);
         if (w_pairs) std::fprintf(stderr, "[prof] windows: %ld pairs, %ld distinct experts (%.1f%% shared)\n", w_pairs, w_uniq, 100.0 * (1.0 - (double)w_uniq / (double)w_pairs));
         if (ht_n) std::fprintf(stderr, "[prof] pool layer step: D2H + sync wait for the router %.1f us, host work after the sync %.1f us (%ld steps)\n", 1e6 * ht_sync / ht_n, 1e6 * ht_host / ht_n, ht_n);
@@ -7288,12 +7291,13 @@ void Engine::forward(const int* ids, int T) {
             else qlin_write(l.sh_w2, d_shared_inter, T, true, l.f_write, l.f_ret, d_shared_out, d_routed_out);
             hts(3);
             if (defer_pool) {  // routed tail: the copies issued before the mixer have had the mixer + shared expert to finish
+            pmark("shared");
             tl_card(l.moe_slot, 3);
                 run_moe_pool(l, T, 3);  // wait for the router ids (the mixer + shared expert are queued), classify, start the copies / CPU experts
                 hts(4);
                 if (T <= 8) run_moe_pool(l, T, 2);  // one launch of the resident + promoted experts after the copies, CPU experts, combine (a prefill chunk did all of it in phase 3)
                 hts(5);
-                pmark("moe_experts");
+                pmark(pp.cjobs.empty() ? "comb_hit" : (pp.cjobs.size() == 1 ? "comb_miss1" : (pp.cjobs.size() == 2 ? "comb_miss2" : "comb_miss3+")));
                 nc_rmsnorm_bf16(d_zroute, l.latent_norm, d_znorm, T, LAT, EPS, st);
                 bf16_linear(d_znorm, l.up, d_routed_out, T, H, LAT);
                 pmark("moe_norm_up");
