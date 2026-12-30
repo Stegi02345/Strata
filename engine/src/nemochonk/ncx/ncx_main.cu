@@ -963,6 +963,20 @@ struct Engine {
     unsigned long long* d_rh = nullptr;         // device part (super batches)
     int rh_rows = 0;                            // rows counted on the device since the last merge
     void rh_merge_device();
+    // learned routing profile (NCX_LEARN_FILE): every 8th decode step the model's own (unbiased) picks are counted on the GPU; the counts are merged into the file
+    // after each request and blended with the built-in prior. Counts only, no text. Changes the placement of the experts, not the computation.
+    std::string learn_file;
+    unsigned long long* d_learn = nullptr;
+    int32_t* d_learn_ids = nullptr;
+    float* d_learn_wts = nullptr;
+    std::vector<double> learn_cnt;
+    std::vector<float> learn_prior;            // the built-in prior
+    double learn_rows = 0;                     // counted tokens (decayed)
+    long learn_step = 0, learn_new = 0;
+    bool learn_now = false;
+    void learn_init();
+    void learn_apply();
+    void learn_merge();
     void refill_from_prompt(std::vector<int>& r_gs, std::vector<int>& r_slots);
     void refill_begin_decode();
     void fetch_experts_batch(const int* gs, const int* slots, int count, cudaStream_t cs);
@@ -3370,6 +3384,7 @@ void Engine::setup_experts() {
         }
     }
 #endif
+    learn_init();
     std::vector<int> order(total_experts);
     std::iota(order.begin(), order.end(), 0);
     // Traffic-density + layer-priority sorting (p_hit * layer_slot_weight / slab_bytes): packs more expected hits per byte of VRAM, pinned RAM, and pageable RAM.
@@ -4654,6 +4669,62 @@ int Engine::pp_begin(int n_tokens, int tmax, bool allow_super) {
     return T;
 }
 
+void Engine::learn_init() {
+    const char* f = std::getenv("NCX_LEARN_FILE");
+    if (!f || !*f) return;
+    learn_file = f;
+    const size_t n = pack.experts.size();
+    learn_cnt.assign(n, 0.0);
+    learn_prior.resize(n);
+    for (size_t i = 0; i < n; ++i) learn_prior[i] = pack.experts[i].p_hit;
+    std::vector<float> v(n + 2);
+    FILE* fp = std::fopen(f, "rb");
+    if (fp) {
+        const size_t got = std::fread(v.data(), 4, n + 2, fp);
+        const bool end = std::fgetc(fp) == EOF;
+        std::fclose(fp);
+        bool ok = got == n + 2 && end && v[0] == 20261230.0f && v[1] >= 0.f && v[1] <= 1e6f;
+        for (size_t i = 0; ok && i < n; ++i) ok = v[i + 2] >= 0.f && v[i + 2] <= 1e6f;
+        if (ok) { learn_rows = v[1]; for (size_t i = 0; i < n; ++i) learn_cnt[i] = v[i + 2]; }
+        else std::fprintf(stderr, "[ncx] learned profile: the file is not usable, starting from the built-in prior\n");
+    }
+    learn_apply();
+    std::fprintf(stderr, "[ncx] learned profile: on, %.0f counted tokens so far\n", learn_rows);
+}
+void Engine::learn_apply() {
+    const double w0 = 300.0;  // the built-in prior counts as this many tokens
+    for (size_t l = 0; l + NEXP <= learn_cnt.size(); l += NEXP) {
+        double sp = 0;
+        for (int e = 0; e < NEXP; ++e) sp += learn_prior[l + e];
+        for (int e = 0; e < NEXP; ++e)
+            pack.experts[l + e].p_hit = (float)((learn_cnt[l + e] / TOPK * sp + w0 * learn_prior[l + e]) / (learn_rows + w0));
+    }
+}
+void Engine::learn_merge() {
+    if (!d_learn || learn_new < 8) return;
+    const size_t n = learn_cnt.size();
+    std::vector<unsigned long long> h(n);
+    CK(cudaStreamSynchronize(st));
+    CK(cudaMemcpy(h.data(), d_learn, n * 8, cudaMemcpyDeviceToHost));
+    CK(cudaMemset(d_learn, 0, n * 8));
+    const double cap = 20000.0;  // older use fades once this many tokens are counted
+    learn_rows += (double)learn_new;
+    learn_new = 0;
+    for (size_t i = 0; i < n; ++i) learn_cnt[i] += (double)h[i] / 256.0;
+    if (learn_rows > cap) { const double f = cap / learn_rows; learn_rows = cap; for (double& c : learn_cnt) c *= f; }
+    learn_apply();
+    std::vector<float> v(n + 2);
+    v[0] = 20261230.0f; v[1] = (float)learn_rows;
+    for (size_t i = 0; i < n; ++i) v[i + 2] = (float)learn_cnt[i];
+    const std::string tmp = learn_file + ".tmp";
+    FILE* fp = std::fopen(tmp.c_str(), "wb");
+    bool ok = fp && std::fwrite(v.data(), 4, v.size(), fp) == v.size();
+    if (fp) ok = std::fclose(fp) == 0 && ok;
+    std::error_code ec;
+    if (ok) { std::filesystem::rename(tmp, learn_file, ec); ok = !ec; }
+    static bool warned = false;
+    if (!ok && !warned) { warned = true; std::fprintf(stderr, "[ncx] learned profile: could not be saved\n"); }
+}
 void Engine::rh_merge_device() {
     if (!d_rh || rh_rows <= 0) return;
     std::vector<unsigned long long> h(rh.size());
@@ -6738,6 +6809,16 @@ void Engine::forward(const int* ids, int T) {
     }
     auto run_layer = [&](Layer& l) {
         auto route_topk = [&](cudaStream_t st_cur) {
+            if (l.moe_slot == 0) learn_now = !learn_file.empty() && T <= 8 && !pp_on && !peer && (learn_step++ & 7) == 0;
+            if (learn_now) {
+                if (!d_learn) {
+                    CK(cudaMalloc(&d_learn, pack.experts.size() * 8)); CK(cudaMemset(d_learn, 0, pack.experts.size() * 8));
+                    CK(cudaMalloc(&d_learn_ids, 8 * TOPK * 4)); CK(cudaMalloc(&d_learn_wts, 8 * TOPK * 4));
+                }
+                nc_moe_router_topk(d_router, l.router_bias, d_learn_ids, d_learn_wts, T, NEXP, TOPK, ROUTED_SCALE, true, st_cur);
+                ncx::launch_route_hist(d_learn_ids, 0, T, TOPK, 1e9f, d_learn + (size_t)l.moe_slot * NEXP, st_cur);
+                if (l.moe_slot == 0) learn_new += T;
+            }
             if (cache_bias > 0.0f && T <= 8 && !tier.full) {
                 tab_flush(l.moe_slot);
                 const ncx::ExpDesc* tab_l = d_tab_all ? (d_tab_all + (size_t)l.moe_slot * NEXP) : nullptr;
