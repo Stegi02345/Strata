@@ -1875,9 +1875,13 @@ struct Engine {
         if (!both) w.raw = nullptr;
     }
     // y[M,N] (float) = W x[M,K]
+    bool head_ok = false;     // this request samples in a way that never picks very unlikely words
+    bool head_short = false;  // the caller only needs the likely words of the next single row
+    float head_gap = std::getenv("NCX_HEAD_GAP") ? (float)std::atof(std::getenv("NCX_HEAD_GAP")) : 9.0f;
     void qlin_f32(const QLin& w, const bf16* x, int M, float* y) {
         if (w.bf) { bf16_linear(x, w.bf, y, M, w.N, w.K); return; }
         if (w.is_iq()) {
+            if (M == 1 && head_short && opt(1024) && opt(16777216) && ncx::launch_head_sel_sm86(w.code, w.raw, x, w.N, w.K, head_gap, y, st)) return;
             if (M == 1 && opt(1024) && ncx::launch_head_sm86(w.code, w.raw, x, w.N, w.K, y, st)) return;
             if (M <= 8) { ncx::launch_gemv_iq_f32(w.code, w.raw, x, M, w.N, w.K, y, st); return; }
             constexpr int NCH = 32768;
@@ -7923,6 +7927,13 @@ void Engine::forward(const int* ids, int T) {
 void Engine::logits(int row0, int n) {
     static const int dbg_skip = std::getenv("NCX_DBG_SKIP") ? std::atoi(std::getenv("NCX_DBG_SKIP")) : 0;
     if ((dbg_skip & 2) && n == 1) return;
+    static FILE* fh_log = std::getenv("NCX_FH_LOG") ? std::fopen(std::getenv("NCX_FH_LOG"), "wb") : nullptr;  // diagnostics: final hidden state of every single-row step (bf16)
+    if (fh_log && n == 1) {
+        std::vector<uint16_t> v((size_t)H);
+        CK(cudaMemcpyAsync(v.data(), d_final_h + (size_t)row0 * H, (size_t)H * 2, cudaMemcpyDeviceToHost, st));
+        CK(cudaStreamSynchronize(st));
+        std::fwrite(v.data(), 2, (size_t)H, fh_log); std::fflush(fh_log);
+    }
     qlin_f32(lm_head, d_final_h + (size_t)row0 * H, n, d_logits);
 }
 
@@ -8981,7 +8992,9 @@ int main(int argc, char** argv) {
         double t0 = now_s();
         for (int g = 0; g < gen; ++g) {
             e.forward(&last, 1);
+            e.head_short = true;
             e.logits(0, 1);
+            e.head_short = false;
             last = e.argmax_row0();
             out_ids.push_back(last);
             if ((g + 1) % 64 == 0) { std::fprintf(stderr, "[bench]   tokens %d-%d: %.1f tok/s, hit rate so far %.3f\n", g - 63, g, 64.0 / (now_s() - t_part), (double)e.tier.hits / (double)(e.tier.hits + e.tier.misses)); t_part = now_s(); }

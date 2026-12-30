@@ -1231,6 +1231,7 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             return ncx_sample_gpu(e, row, temp, top_p, min_p, top_k, rng);
         };
         int next = pick();
+        e.head_ok = temp <= 1.0f && (temp <= 0.f || min_p >= 0.004f || top_p <= 0.97f);  // very unlikely words are cut by the sampler anyway
         int gen_cnt = 0;
         const char* finish = "length";
         auto hold = strata::core::slot_hold_from(hold_n, hold_id, hold_n > 0 && hold_id >= 0);
@@ -1349,7 +1350,9 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
             if (e.kv_elastic && !e.ensure_kv_for(e.pos + 1)) { finish = "length"; break; }
             e.forward(&next, 1);
             live.push_back(next);
+            e.head_short = e.head_ok;
             e.logits(0, 1);
+            e.head_short = false;
             next = pick();
         }
         const double tg_ms = (now_s() - tg0) * 1000.0;

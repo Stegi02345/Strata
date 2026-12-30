@@ -283,6 +283,7 @@ void launch_decode_iq_to_q8_64(int code, const uint8_t* src, int rows, int cols,
 void launch_gemv_iq_bf16(int code, const uint8_t* raw, const __nv_bfloat16* x, int M, int N, int K, bool act, float cs, __nv_bfloat16* y, cudaStream_t st);
 void launch_gemv_iq_f32(int code, const uint8_t* raw, const __nv_bfloat16* x, int M, int N, int K, float* y, cudaStream_t st);
 // Ampere, one row; false = not this card / format / shape (nothing launched)
+bool launch_head_sel_sm86(int code, const uint8_t* raw, const __nv_bfloat16* x, int N, int K, float gap, float* y, cudaStream_t st);  // words outside the preselection get -1e30
 bool launch_head_sm86(int code, const uint8_t* raw, const __nv_bfloat16* x, int N, int K, float* y, cudaStream_t st);
 // dense FFN, Ampere (ncx_dense_sm86.cuh): w2 kept by columns; launch_dense_col_* are the other ways to use that layout
 bool dense_to_columns(int code, const uint8_t* raw, uint8_t* dst, int N, int K, cudaStream_t st);

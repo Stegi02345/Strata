@@ -666,7 +666,9 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
     int n_acc = 0;
     if (K == 0) {
         e.forward(vt.data(), 1);
+        e.head_short = e.head_ok;
         e.logits(0, 1);
+        e.head_short = false;
         if (sampler) {
             if (prepare_sampler) prepare_sampler(1);
             am[0] = sampler(0);

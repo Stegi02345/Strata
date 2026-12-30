@@ -1473,6 +1473,7 @@ void launch_slice_out_h_f32(const __half* c, int M, int nn, int N, int n0, float
 #include "ncx_pp_trunk.cuh"
 #include "ncx_gin_sm86.cuh"  // Ampere: GDP input projection for raw IQ weights (decode + prefill)
 #include "ncx_gemv_sm86.cuh"  // Ampere: LM head + shared expert for raw IQ weights (decode, one row)
+#include "ncx_headsel_sm86.cuh"  // Ampere: LM head with preselection (decode, one row)
 #include "ncx_dense_sm86.cuh"  // Ampere: dense FFN (Q8_0) and GDP output projection (decode, one row)
 #include "ncx_exp_sm86.cuh"  // Ampere: routed experts, w1 + w2 in one launch (decode, one row)
 #if defined(STRATA_USE_HIP)
