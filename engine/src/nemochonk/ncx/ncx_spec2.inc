@@ -678,10 +678,16 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
             am[0] = e.argmax_row0();
         }
     } else {
+        static const bool wlog = std::getenv("NCX_SPEC_WLOG") != nullptr;
+        const double wa = now_s();
+        const uint64_t wm = e.tier.misses;
         e.record_hist = true;
         e.forward(vt.data(), K + 1);
         e.record_hist = false;
+        double wb = 0;
+        if (wlog) { CK(cudaStreamSynchronize(e.st)); wb = now_s(); }
         e.logits(0, K + 1);
+        if (wlog) { CK(cudaStreamSynchronize(e.st)); std::fprintf(stderr, "[wsplit] T %d layers %.2f head %.2f missing %d\n", K + 1, 1e3 * (wb - wa), 1e3 * (now_s() - wb), (int)(e.tier.misses - wm)); }
         if (sampler) {
             // P20: batch-filter all K+1 verify rows on GPU in ONE pass + ONE sync (zero RNG change), then sample sequentially.
             if (prepare_sampler) prepare_sampler(K + 1);
@@ -709,6 +715,8 @@ static int spec2_cycle(Spec2& S, int y_cur, int budget, std::vector<int>& emitte
     const double ms = 1e3 * (now_s() - tv0);
     S.st.t_verify += now_s() - tv0;
     S.measured(K + 1, ms);
+    static const bool wlog = std::getenv("NCX_SPEC_WLOG") != nullptr;  // diagnostics: size, accepted drafts and time of every window
+    if (wlog && K > 0) std::fprintf(stderr, "[win] T %d acc %d ms %.2f plain %.2f match %d\n", K + 1, n_acc, ms, S.cw[1], c_look.match_len);
     // emit: accepted drafts, then the bonus
     for (int j = 0; j < n_acc && !stop; ++j) {
         if ((int)emitted.size() >= budget) { stop = true; break; }

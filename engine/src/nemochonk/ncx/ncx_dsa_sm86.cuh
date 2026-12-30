@@ -660,6 +660,7 @@ bool launch_dsa_topk_sm86(const __nv_bfloat16*, const __nv_bfloat16*, const __nv
 void launch_dsa_attn_sm86(const __nv_bfloat16*, const __nv_bfloat16*, const __nv_bfloat16*, const int32_t*, int, float*, float*, __nv_bfloat16*, cudaStream_t) {}
 void launch_dsa_out_sm86(const uint8_t*, __nv_bfloat16*, float*, const float*, const float*, cudaStream_t) {}
 #else
+void launch_tstamp(void* p, cudaStream_t st);
 bool launch_norm_sm86(const float* streams, const float* rp, const __nv_bfloat16* nw, __nv_bfloat16* out, float eps, cudaStream_t st) {
     static const bool fp32 = std::getenv("NCX_IQ_FP32") && std::atoi(std::getenv("NCX_IQ_FP32")) != 0;
     if (fp32 || !gin86::is_ampere()) return false;
@@ -703,10 +704,26 @@ bool launch_dsa_topk_sm86(const __nv_bfloat16* q, const __nv_bfloat16* w, const 
     if (kv <= topk || kv > 80 * 8192) return false;
     uint32_t* g = dsa86::bufs(st).g;
     const int ch = dsa86::chunk_of(kv), nb = (kv + ch - 1) / ch;
+    static const bool kt_on = std::getenv("NCX_KT") != nullptr;  // diagnostics: card time of the parts
+    static unsigned long long* kt_h = nullptr;
+    static uint8_t* kt_p = nullptr;
+    static long kt_n = 0;
+    if (kt_on && !kt_h) { cudaHostAlloc((void**)&kt_h, 64, cudaHostAllocMapped); cudaHostGetDevicePointer((void**)&kt_p, kt_h, 0); }
+    if (kt_on) {
+        static double a[4] = {};
+        cudaStreamSynchronize(st);
+        if (++kt_n > 1) for (int i = 0; i < 4; ++i) a[i] += (double)(kt_h[i + 1] - kt_h[i]) / 1e3;
+        if (kt_n % 1024 == 1023) std::fprintf(stderr, "[dsa] kv %d mean us: score %.1f, radix %.1f, count %.1f, emit %.1f\n", kv, a[0] / (kt_n - 1), a[1] / (kt_n - 1), a[2] / (kt_n - 1), a[3] / (kt_n - 1));
+        launch_tstamp(kt_p, st);
+    }
     dsa86::k_score<<<nb, 512, 0, st>>>(q, w, keys, scores, g, kv, ch, 1.0f / sqrtf(512.0f));
+    if (kt_on) launch_tstamp(kt_p + 8, st);
     dsa86::k_radix<<<nb, 256, 0, st>>>(scores, g, kv, ch, topk);
+    if (kt_on) launch_tstamp(kt_p + 16, st);
     dsa86::k_count<<<nb, 256, 0, st>>>(scores, g, kv, ch);
+    if (kt_on) launch_tstamp(kt_p + 24, st);
     dsa86::k_emit<<<nb, 256, 0, st>>>(scores, g, kv, ch, topk, out);
+    if (kt_on) launch_tstamp(kt_p + 32, st);
     return true;
 }
 void launch_dsa_attn_sm86(const __nv_bfloat16* q, const __nv_bfloat16* kc, const __nv_bfloat16* vc, const int32_t* sparse, int len, float* po, float* pm,

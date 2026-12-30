@@ -2374,6 +2374,20 @@ struct Engine {
     const char* tlog = std::getenv("NCX_TLOG");
     TL2* tl_h = nullptr; uint8_t* tl_d = nullptr; int tl_tok = 0; long tl_base = -1;
     TL2* tl_at(int slot) { return tl_base < 0 ? nullptr : tl_h + tl_base + slot; }
+    // NCX_KT=1 (diagnostics): card time of the launches of a GDP + MoE layer, median over 64 tokens x all layers
+    unsigned long long *kt_h = nullptr, *kt_d = nullptr; int kt_n = 0;
+    void kt(int k) {
+        static const bool on = std::getenv("NCX_KT") != nullptr;
+        if (!on) return;
+        constexpr int NL = 28 * 64;
+        if (!kt_h) { CK(cudaHostAlloc((void**)&kt_h, (NL + 1) * 64, cudaHostAllocMapped)); CK(cudaHostGetDevicePointer((void**)&kt_d, kt_h, 0)); std::memset(kt_h, 0, (NL + 1) * 64); }
+        if (k == 0 && ++kt_n > NL) {
+            CK(cudaStreamSynchronize(st));
+            for (int j = 0; j < 5; ++j) { std::vector<double> v; for (int i = 1; i < NL; ++i) if (kt_h[i * 8 + j] && kt_h[i * 8 + j + 1] > kt_h[i * 8 + j]) v.push_back((kt_h[i * 8 + j + 1] - kt_h[i * 8 + j]) / 1e3); std::sort(v.begin(), v.end()); if (v.size()) std::fprintf(stderr, "[kt] %d: median %.1f us, p10 %.1f (%zu)\n", j, v[v.size() / 2], v[v.size() / 10], v.size()); }
+            std::memset(kt_h, 0, (NL + 1) * 64); kt_n = 1;
+        }
+        ncx::launch_tstamp(kt_d + (size_t)kt_n * 8 + k, st);
+    }
     void tl_card(int slot, int k) { if (tl_base >= 0) ncx::launch_tstamp(tl_d + (tl_base + slot) * sizeof(TL2) + k * 8, st); }
     void tl_host(int slot, int k) { if (tl_base >= 0) tl_h[tl_base + slot].h[k] = now_s(); }
     void tl_begin(int T) {
@@ -7049,7 +7063,9 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
         qlin(g.wo, d_gdp_onorm, T, d_mixer);
         return;
     }
+    if (T == 1) kt(0);
     run_in(d_gdp_fused);
+    if (T == 1) kt(1);
     pmark("g_in");
     const bool rec = record_hist && T <= HIST_SLOTS && g.ssm_hist != nullptr;
     // sp-mega: conv + recurrence + o-norm of a decode token/window in one launch (bit-identical; NCX_GDP_FUSE=0 = unfused launches)
@@ -7098,6 +7114,7 @@ void Engine::run_gdp(Layer& l, int T, bool skip_wo) {
         if (!(opt(1048576) && (dsa_sub & 4) && ncx::launch_gdp_step_sm86(pq, g.conv_w, g.q_conv, g.k_conv, g.v_conv, g.A_log, g.dt_bias, g.ssm, g.o_norm, d_gdp_onorm, -1e30f, EPS, st)))
         nc_gdp_t1_fused(pq, g.q_conv, g.conv_w, pk, g.k_conv, g.conv_w + (size_t)DQ * 4, pv, g.v_conv, g.conv_w + (size_t)(DQ + DK) * 4, pd, pb, g.A_log,
                         g.dt_bias, g.ssm, pg, g.o_norm, d_gdp_onorm, GDP_HEADS, -1e30f, EPS, st);
+        kt(2);
         pmark("g_fused");
         if (skip_wo) return;
         qlin(g.wo, d_gdp_onorm, T, d_mixer);
@@ -7842,7 +7859,9 @@ void Engine::forward(const int* ids, int T) {
         } else if (l.ffn == 2) {
             if (!ffn_in_ready) nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, T, H, R, EPS, st, pack.is_gguf, nullptr);
             const bool late_write = defer_pool || peer || use_wstep;  // the routed output is produced after the shared expert (or deferred via wide_step)
+            if (T == 1) kt(3);
             const bool sh86 = late_write && !(dbgp & 8) && shared_sm86(l, T);
+            if (T == 1) kt(4);
             if (!(dbgp & 8) && !sh86) qlin(l.sh_w1, d_ffn_in, T, d_shared_inter);
             if (sub_cb) { sub_cb("ffn_in", d_ffn_in, (size_t)T * H * 2); sub_cb("shared_inter", d_shared_inter, (size_t)T * IDIM * 2); }
             if (late_write) { if (!(dbgp & 8) && !sh86) qlin_act(l.sh_w2, d_shared_inter, T, d_shared_out); }
