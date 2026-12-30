@@ -1187,6 +1187,8 @@ struct Engine {
     int dmode = 0;
     uint8_t* d_arena = nullptr;
     size_t arena_used = 0, arena_cap = 0;
+    struct TrunkBlock { uint8_t* p; size_t used; };
+    std::vector<TrunkBlock> trunk_blocks;
     template <typename T>
     T* dalloc(size_t n, size_t* acct = nullptr) {
         if (dmode) {
@@ -1198,6 +1200,29 @@ struct Engine {
             }
             arena_used += b;
             return (T*)q;
+        }
+        // The driver hands out card memory in 2 MiB steps: one allocation per weight wastes about 0.3 GiB on the ~350 trunk tensors. They are never freed one by one,
+        // so they are packed into 128 MiB blocks (NCX_TRUNK_PACK=0: one allocation each).
+        static const bool pack_on = !std::getenv("NCX_TRUNK_PACK") || std::atoi(std::getenv("NCX_TRUNK_PACK")) != 0;
+        constexpr size_t TB = 128ull << 20;
+        if (pack_on && acct == &bytes_trunk && n > 0 && n * sizeof(T) < TB) {
+            const size_t nb = n * sizeof(T), al = nb >= 65536 ? 4096 : 256;
+            TrunkBlock* best = nullptr;
+            for (TrunkBlock& k : trunk_blocks) {  // tightest block that still has room
+                const size_t o = (k.used + al - 1) & ~(al - 1);
+                if (o + nb <= TB && (!best || k.used > best->used)) best = &k;
+            }
+            if (!best) {
+                void* q = nullptr;
+                if (cudaMalloc(&q, TB) == cudaSuccess) { trunk_blocks.push_back({(uint8_t*)q, 0}); best = &trunk_blocks.back(); }
+                else (void)cudaGetLastError();
+            }
+            if (best) {
+                const size_t o = (best->used + al - 1) & ~(al - 1);
+                best->used = o + nb;
+                *acct += nb;
+                return (T*)(best->p + o);
+            }
         }
         void* p = nullptr;
         cudaError_t e = cudaMalloc(&p, n * sizeof(T));
