@@ -2874,6 +2874,7 @@ void launch_biased_router_topk(const float* router_logits, const float* router_b
     k_ncx_biased_router_topk<<<T, 256, 0, st>>>(router_logits, router_biases, tab_layer, peer_own_layer,
                                                 cache_bias, topk_ids, topk_weights, E, K, routed_scale, keep);
 }
+#include "ncx_route_sm86.cuh"  // Ampere: the bf16 path around the routed experts (decode, one row)
 // Hot-selected-page VRAM cache/ring for --kv-resident (zero host sync, bit-exact)
 // ============================================================================
 struct KvHotCacheMeta {

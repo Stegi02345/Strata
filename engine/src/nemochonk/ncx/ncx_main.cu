@@ -729,6 +729,7 @@ struct Engine {
     int ab_mask = std::getenv("NCX_AB") ? std::atoi(std::getenv("NCX_AB")) : 0;
     bool opt(int bit) const { return (opt_mask & bit) && (ab_use || !(ab_mask & bit)); }
     bool ab_use = true;
+    bool front86 = false, tail86 = false;  // NCX_OPT 262144, this layer: ids already posted by the fused front / combine + norm in one launch
     bool kick_test = std::getenv("NCX_KICK_TEST") != nullptr;
     void tab_build_layer(int slot) {
         for (int e = 0; e < NEXP; ++e) {
@@ -6045,8 +6046,11 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
                 std::memcpy(h_cpidx_m, pp.cpair.data(), pp.cpair.size() * 4);
                 const bool ahead = ahead_opt && ahead_ok && opt(1) && !ahead_ssd && !ht_cpu;
                 ncx::launch_wait_flag(fs_dev + 16, ++fs_gate_seq, st, ahead ? 2400000000ll : 900000000ll, fs_dev + 20);  // about 1.4 s / 0.5 s
+                if (tail86) ncx::launch_route_mix_sm86(xs.y, d_topk_wts, d_ycpu_m, d_cpidx_m, (int)pp.cjobs.size(), l.latent_norm, d_znorm, EPS, st);
+                else {
                 ncx::launch_scatter_rows(d_ycpu_m, d_cpidx_m, (int)pp.cjobs.size(), xs.y, st);
                 ncx::launch_expert_combine(xs.y, d_topk_wts, T, TOPK, d_zroute, st);
+                }
                 if (!(ahead && opt(64))) (void)cudaStreamQuery(st);  // Windows: hand the queued work to the card (ahead: one submission together with the next layer)
                 if (ahead) { ahead_pend = true; ahead_t0 = tg0; pp.active = false; return; }
             }
@@ -6078,7 +6082,8 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
                 ncx::launch_scatter_rows(d_ycpu, d_cpidx, (int)pp.cjobs.size(), xs.y, st);
             }
         }
-        ncx::launch_expert_combine(xs.y, d_topk_wts, T, TOPK, d_zroute, st);
+        if (tail86) ncx::launch_route_mix_sm86(xs.y, d_topk_wts, nullptr, nullptr, 0, l.latent_norm, d_znorm, EPS, st);
+        else ncx::launch_expert_combine(xs.y, d_topk_wts, T, TOPK, d_zroute, st);
         pp.active = false;
         return;
     }
@@ -6096,7 +6101,9 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         }
         pp.early = early_on && d_tab_all && decode_like && !peer && taps_dir.empty() && !sub_cb;
         pp.posted = fs_ids && decode_like && !peer && phase == 1 && use_cpu;
-        if (pp.posted) ncx::launch_post_ids(d_topk_ids, P, d_latent, T * LAT, fs_ids_dev, fs_lat_dev, fs_dev, ++fs_ids_seq, st);
+        if (front86 && !pp.posted) { std::fprintf(stderr, "[ncx] fused routed branch: internal error\n"); std::exit(7); }
+        if (front86) {}
+        else if (pp.posted) ncx::launch_post_ids(d_topk_ids, P, d_latent, T * LAT, fs_ids_dev, fs_lat_dev, fs_dev, ++fs_ids_seq, st);
         else CK(cudaMemcpyAsync(h_ids, d_topk_ids, (size_t)P * 4, cudaMemcpyDeviceToHost, st));
         if (use_cpu && !pp.posted) CK(cudaMemcpyAsync(h_lat.data(), d_latent, (size_t)T * LAT * 2, cudaMemcpyDeviceToHost, st));
         ncx::launch_expert_prep(d_latent, T, xs, st);
@@ -7321,6 +7328,7 @@ void Engine::forward(const int* ids, int T) {
                 ncx::launch_route_hist(d_learn_ids, 0, T, TOPK, 1e9f, d_learn + (size_t)l.moe_slot * NEXP, st_cur);
                 if (l.moe_slot == 0) learn_new += T;
             }
+            if (front86) return;
             if (cache_bias > 0.0f && T <= 8 && !tier.full) {
                 tab_flush(l.moe_slot);
                 const ncx::ExpDesc* tab_l = d_tab_all ? (d_tab_all + (size_t)l.moe_slot * NEXP) : nullptr;
@@ -7402,8 +7410,18 @@ void Engine::forward(const int* ids, int T) {
         if (l.ffn == 2) {
             const bool layer_ov = sm120_overlap_ok && ncx::sm120::overlap_supports_layer(l.moe_slot);
             pmark("pre");
+            const bool r86 = T == 1 && opt(262144) && defer_pool && !dm && !layer_ov && !use_wstep && !fuse_decode_ok(T) && dbgp == 0 && pack.is_gguf && R == 3;
+            tail86 = r86 && ncx::route_tail_sm86_ok(H, LAT, TOPK);
+            front86 = false;
+            if (r86 && cache_bias > 0.0f && d_tab_all && fs_ids && cpool && cpu_experts_on && (cpu_max_pinned > 0 || cpu_max_pageable > 0)) {  // the condition of pp.posted
+                tab_flush(l.moe_slot);
+                front86 = ncx::launch_route_front_sm86(d_streams, l.sc_read, l.sc_norm, l.gate, l.down, l.router_bias, d_tab_all + (size_t)l.moe_slot * NEXP, cache_bias, ROUTED_SCALE, EPS,
+                                                       H, LAT, NEXP, TOPK, d_router, d_latent, d_topk_ids, d_topk_wts, (int*)fs_ids_dev, fs_lat_dev, fs_dev, fs_ids_seq + 1, st);
+                if (front86) ++fs_ids_seq;
+            }
             fr = fuse_decode_ok(T) && !(dbgp & 16);
-            if (fr) {  // wide read + norm + router GEMV + down GEMV in one launch (T == 1)
+            if (front86) route_topk(st);  // only the learning step is left
+            else if (fr) {  // wide read + norm + router GEMV + down GEMV in one launch (T == 1)
                 if (ov) { CK(cudaEventRecord(ev_fork, st)); tl(l, 0); }
                 nc_route_down_fused(d_streams, l.sc_read, l.sc_norm, l.gate, l.down, d_router, d_latent, NEXP, LAT, EPS, st);
                 if (ov) {
@@ -7475,7 +7493,7 @@ void Engine::forward(const int* ids, int T) {
             pmark("moe_router");
             if (sub_cb) { sub_cb("shortcut", d_shortcut, (size_t)T * H * 2); sub_cb("router_f32", d_router, (size_t)T * NEXP * 4); sub_cb("topk_ids", d_topk_ids, (size_t)T * TOPK * 4); sub_cb("topk_wts", d_topk_wts, (size_t)T * TOPK * 4); }
             if (dpar) CK(cudaStreamWaitEvent(st, ev_db, 0));
-            else if (!fr && !(dbgp & 16)) bf16_linear(d_shortcut, l.down, d_latent, T, LAT, H);
+            else if (!fr && !front86 && !(dbgp & 16)) bf16_linear(d_shortcut, l.down, d_latent, T, LAT, H);
             if (peer) {
                 peer->dispatch(l.moe_slot, T, d_topk_ids, d_topk_wts, d_latent, CLAMP, st);  // GPU1 starts now, finish() below joins it
                 if (!tier.full) run_moe_pool(l, T);
@@ -7604,8 +7622,11 @@ void Engine::forward(const int* ids, int T) {
                 if (T <= 8) run_moe_pool(l, T, 2);  // one launch of the resident + promoted experts after the copies, CPU experts, combine (a prefill chunk did all of it in phase 3)
                 hts(5);
                 pmark(pp.cjobs.empty() ? "comb_hit" : (pp.cjobs.size() == 1 ? "comb_miss1" : (pp.cjobs.size() == 2 ? "comb_miss2" : "comb_miss3+")));
+                if (tail86) ncx::launch_route_up_sm86(d_znorm, l.up, d_shared_out, l.f_write, l.f_ret, d_streams, st);
+                else {
                 nc_rmsnorm_bf16(d_zroute, l.latent_norm, d_znorm, T, LAT, EPS, st);
                 bf16_linear(d_znorm, l.up, d_routed_out, T, H, LAT);
+                }
                 pmark("moe_norm_up");
             }
             if (peer) {
@@ -7619,7 +7640,7 @@ void Engine::forward(const int* ids, int T) {
                 }
             }
             if (use_wstep) pw = {d_routed_out, d_shared_out, l.f_write, l.f_ret};
-            else if (late_write) nc_wide_write(d_streams, d_routed_out, d_shared_out, l.f_write, l.f_ret, MAX_FORGET, T, H, R, st, pack.is_gguf);
+            else if (late_write && !tail86) nc_wide_write(d_streams, d_routed_out, d_shared_out, l.f_write, l.f_ret, MAX_FORGET, T, H, R, st, pack.is_gguf);
         }
         pmark(l.ffn == 1 ? "ffn_dense" : (l.ffn == 2 ? "ffn_moe_rest" : "other"));
         if (l.ffn == 2) { tl_card(l.moe_slot, 4); tl_host(l.moe_slot, 1); }

@@ -305,6 +305,14 @@ void launch_pack_6_bf16(const __nv_bfloat16* a0, int n0, const __nv_bfloat16* a1
 void launch_biased_router_topk(const float* router_logits, const float* router_biases, const ExpDesc* tab_layer,
                                const uint8_t* peer_own_layer, float cache_bias, int32_t* topk_ids, float* topk_weights,
                                int T, int E, int K, float routed_scale, cudaStream_t st);
+// one decode row on Ampere (ncx_route_sm86.cuh): shortcut read + norm + gate + down + biased top-k + host hand-over in one launch (false: not available),
+// CPU rows + combine + latent norm, up projection + residual write
+bool launch_route_front_sm86(const float* streams, const float* read_param, const __nv_bfloat16* norm_w, const __nv_bfloat16* gate, const __nv_bfloat16* down,
+                             const float* bias, const ExpDesc* tab_layer, float cache_bias, float routed_scale, float eps, int H, int L, int E, int K,
+                             float* router, __nv_bfloat16* latent, int32_t* ids, float* wts, int* h_ids, void* h_lat, void* flag, uint32_t seq, cudaStream_t st);
+bool route_tail_sm86_ok(int H, int L, int K);
+void launch_route_mix_sm86(const float* y, const float* wts, const float* cpu_rows, const int* cpu_idx, int n, const __nv_bfloat16* norm_w, __nv_bfloat16* out, float eps, cudaStream_t st);
+void launch_route_up_sm86(const __nv_bfloat16* zn, const __nv_bfloat16* up, const __nv_bfloat16* add, const float* wp, const float* rp, float* streams, cudaStream_t st);
 // Hot-selected-page VRAM cache/ring for --kv-resident (zero host sync, bit-exact)
 struct KvHotCacheMeta;
 void launch_kv_hot_init_prefix(int32_t* d_tok_to_slot, int32_t* d_slot_tok, int n_prefix, cudaStream_t st);
