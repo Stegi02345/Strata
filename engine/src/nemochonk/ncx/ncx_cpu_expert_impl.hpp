@@ -136,6 +136,10 @@ void rows_dot_iq_avx2(int code, const uint8_t* base, int K, int r0, int nrows, c
 void rows_dot_iq_m_avx2(int code, const uint8_t* base, int K, int r0, int nrows, const float* const* xs, int M, float* const* outs);
 void rows_dot_iq_avx2_fast(int code, const uint8_t* base, int K, int r0, int nrows, const float* x, float* out);
 void rows_dot_iq_m_avx2_fast(int code, const uint8_t* base, int K, int r0, int nrows, const float* const* xs, int M, float* const* outs);
+inline int iq_cpu_first() {  // DC_IQ1_S = 31 (upstream starts at 32, so IQ1_S ran in the scalar path); NCX_CPU_IQ1S=0: as upstream
+    static const int c = [] { const char* v = std::getenv("NCX_CPU_IQ1S"); return v && std::atoi(v) == 0 ? 32 : 31; }();
+    return c;
+}
 inline bool iq_cpu_fast() {  // NCX_CPU_IQ_FAST=0: the older IQ kernels (same results)
     static const bool on = [] { const char* v = std::getenv("NCX_CPU_IQ_FAST"); return !v || std::atoi(v) != 0; }();
     return on;
