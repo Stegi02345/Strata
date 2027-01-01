@@ -1044,6 +1044,17 @@ private:
     int32_t *h_tree_commit_ = nullptr, *m_tree_commit_ = nullptr, *d_tree_commit_ = nullptr;
     cudaGraphExec_t exec_nr_[2][strata::kernels::kVerifyLongT + 1] = {};   // #871: the doorbell variant of a stage that is all-resident otherwise
     bool launched_[2][strata::kernels::kVerifyLongT + 1] = {}, launched_nr_[2][strata::kernels::kVerifyLongT + 1] = {};   ///< this graph has been launched once (early_ple_flag: a cold first launch raises the PLE flag first)
+    // STRATA_AB (ab_toggle.hpp): the window graphs of the side that is not in exec_ / exec_nr_
+    struct AbGraphs {
+        cudaGraphExec_t exec[2][strata::kernels::kVerifyLongT + 1] = {};
+        cudaGraphExec_t exec_nr[2][strata::kernels::kVerifyLongT + 1] = {};
+        bool launched[2][strata::kernels::kVerifyLongT + 1] = {};
+        bool launched_nr[2][strata::kernels::kVerifyLongT + 1] = {};
+        strata::core::SoloBitplaneBank<strata::kernels::kVerifyLongT> bp_solo;
+    } ab_graphs_;
+    int ab_loaded_ = 0;
+    void ab_select(int side);
+    void ab_drop();
     int sel_long_ = 0;
     int64_t split_topk_at_ = 0;
     int select_graph(int64_t pos0, int T, bool trace) const;

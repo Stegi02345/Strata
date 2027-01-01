@@ -11,6 +11,7 @@
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/defaults_026.hpp"
+#include "strata/core/ab_toggle.hpp"
 #include "strata/core/device_hits_plan.hpp"
 #include "strata/core/pcie_fetch_overlap.hpp"
 #include "strata/core/doorbell_res.hpp"
@@ -1117,6 +1118,7 @@ Verifier::~Verifier() {
     for (auto& row : exec_nr_)
         for (auto& e : row)
             if (e) cudaGraphExecDestroy(e);
+    ab_drop();
     for (auto& row : exec_tree_)
         for (auto& e : row)
             if (e) cudaGraphExecDestroy(e);
@@ -6548,10 +6550,29 @@ std::string Verifier::profile_report() {
     return out;
 }
 
+void Verifier::ab_select(int side) {
+    if (side == ab_loaded_) return;
+    std::swap(exec_, ab_graphs_.exec);
+    std::swap(exec_nr_, ab_graphs_.exec_nr);
+    std::swap(launched_, ab_graphs_.launched);
+    std::swap(launched_nr_, ab_graphs_.launched_nr);
+    std::swap(bp_state_.solo, ab_graphs_.bp_solo);
+    ab_loaded_ = side;
+}
+
+void Verifier::ab_drop() {
+    for (auto* tab : {&ab_graphs_.exec, &ab_graphs_.exec_nr})
+        for (auto& row : *tab)
+            for (auto& e : row)
+                if (e != nullptr) (void) cudaGraphExecDestroy(e);
+    ab_graphs_ = {};
+}
+
 void Verifier::invalidate_solo_graphs() {
     if (device_ < 0 || prelaunched_ != 0) return;
     const OnDevice on_dev(device_);
     if (cs_) (void) cudaStreamSynchronize(cs_);
+    ab_drop();
     for (int s = 0; s < 2; ++s) {
         for (int t = 0; t <= strata::kernels::kVerifyLongT; ++t) {
             for (cudaGraphExec_t* e : {&exec_[s][t], &exec_nr_[s][t]})
@@ -7466,6 +7487,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     }
     const LoopVisit* cvis = hop >= 0 ? &cyc_visits_[(size_t) cyc_visit_] : nullptr;
 #endif
+    if (strata::core::ab_graphs() && prelaunched_ == 0 && next_ == nullptr) ab_select(strata::core::ab_side().load());   // STRATA_AB
     if (T < 1 || T > max_t_) { err = "verify: window size out of range"; return false; }
     // a layer split's hand-off buffers hold kVerifyMaxT rows
     if (T > kVerifyMaxT && (next_ != nullptr || lb_ > 0)) { err = "verify: windows past 8 tokens need one stage"; return false; }
@@ -8350,6 +8372,7 @@ void Verifier::megakernel_off() {
     const bool was_bypass = bypass_loaded_;
     if (was_bypass) select_loop_bypass(false);
 #endif
+    ab_drop();
     for (auto& row : exec_)
         for (auto& e : row)
             if (e != nullptr) { (void) cudaGraphExecDestroy(e); e = nullptr; }
@@ -10122,6 +10145,7 @@ bool Verifier::drop_window_graphs(int& dropped, std::string& err) {
         err = "verify: synchronizing before dropping the window graphs failed";
         return false;
     }
+    ab_drop();
 #ifdef STRATA_WITH_LOOP
     const bool was_bypass = bypass_loaded_;
     if (was_bypass) select_loop_bypass(false);

@@ -47,6 +47,7 @@
 #include "strata/core/rdna23_opt.hpp"
 #include "strata/core/gfx12_chunk.hpp"
 #include "strata/core/nv_chunk.hpp"
+#include "strata/core/ab_toggle.hpp"
 #include "strata/core/device_hits_plan.hpp"
 #include "strata/core/nv_defaults.hpp"
 #if defined(STRATA_MOE_PROVIDER) && STRATA_MOE_PROVIDER
@@ -37924,6 +37925,8 @@ int main(int argc, char** argv) {
             double dt_adapt_wait = 0, dt_adapt_join = 0;   // the tier's wait before a window / join after the draft (ms, summed)
             const int64_t dt_sw0 = ajob ? a_swapped : adapt_nswaps;
             int64_t dec_windows = 0, dec_T = 0;
+            strata::core::AbRounds ab_rounds;   // STRATA_AB
+            Clock::time_point ab_t0 = d0;
             // STRATA_MASK_STATS=1 (plan 3-4): this request's mask windows - MQ exchanges, the average rows asked
             // for and answered, the average tokens adopted, the MQ round-trip ms per exchange
             static const bool mask_stats = std::getenv("STRATA_MASK_STATS") != nullptr;
@@ -41205,6 +41208,11 @@ int main(int argc, char** argv) {
                     auto msd = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };
                     dt_run += msd(tw0, tw1); dt_commit += msd(tw1, tw2); dt_draft += msd(tw2, tw3);
                     ++dec_windows; dec_T += merged ? 1 : T;   // a merged window's prompt rows are not decode rows
+                    if (strata::core::ab_on()) {
+                        const Clock::time_point now = Clock::now();
+                        ab_rounds.add(merged ? 0 : T, msd(ab_t0, now));
+                        ab_t0 = now;
+                    }
                 }
                 pcie_auto_step(req_pcie_frac);   // the default share, refined from the CPU pool's speed (PcieAuto); a request's own share is left alone
                 if (adapt_thr.joinable()) {
@@ -41490,6 +41498,7 @@ int main(int argc, char** argv) {
                 std::fflush(stdout);
                 continue;
             }
+            if (strata::core::ab_on() && dec_windows > 0) ab_rounds.report();
             if (dec_timing && dec_windows > 0) {
                 const DecSnap d1 = dec_snap();
                 const double w = (double) dec_windows, L = (double) g.n_layers;
