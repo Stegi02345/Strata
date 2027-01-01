@@ -23933,7 +23933,10 @@ int main(int argc, char** argv) {
 #else
         constexpr bool rdna23_no_pcie = false;
 #endif
-        const bool no_pcie_ok = rdna23_no_pcie ? ((adapt_fetch() == 0 || fetch_off == nullptr) && no_pcie_block == nullptr)
+        // STRATA_DEVICE_HITS_ASYNC=1: the on-device hit plan beside the asynchronous tier (one GPU; the other reasons above still hold)
+        const bool hits_async = o.adapt_async && strata::core::device_hits_async_on() && o.batch <= 0 && o.pipeline_windows <= 0 && fetch_off != nullptr &&
+                                std::strcmp(fetch_off, "--adapt-async") == 0;
+        const bool no_pcie_ok = hits_async ? true : rdna23_no_pcie ? ((adapt_fetch() == 0 || fetch_off == nullptr) && no_pcie_block == nullptr)
                                                : (fetch_off == nullptr);
         if (no_pcie_ok && !pcie_auto.on && drive.d.pcie_num == 0 && fs_swap == nullptr && !ver.pcie_balance_on()) {
             ver.set_no_pcie_share(true);

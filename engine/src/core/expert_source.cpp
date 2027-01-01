@@ -3,6 +3,7 @@
 #include "strata/core/reference_placement.hpp"
 #include "strata/core/expert_nibble.hpp"
 #include "strata/core/tail_skip_default.hpp"
+#include "strata/core/device_hits_plan.hpp"
 #include "strata/core/cgroup_mount.hpp"
 #include "strata/core/conversation_memory.hpp"
 #include "strata/core/foresight_swap.hpp"
@@ -6653,7 +6654,8 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         const char* h = std::getenv("STRATA_VERIFY_DEVICE_HITS");
         return (p != nullptr && std::atoi(p) != 0) || (h != nullptr && std::atoi(h) != 0);
     }();
-    const bool gpu_zeroes_hits = (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap && dec_batch && !device_plan && !d.plan->host_zeroes_hits);
+    const bool gpu_zeroes_hits = (d.plan != nullptr && n <= kMaxWindowEntries && n <= d.plan->cap && dec_batch &&
+                                  (!device_plan || (d.plan->device_hits_only && device_hits_async_on())) && !d.plan->host_zeroes_hits);
     bool any_cpu = false;
     bool any_tail = false;
     for (int64_t i = 0; i < n; ++i) {

@@ -4515,6 +4515,107 @@ __global__ void __launch_bounds__(NT) resident_hits_plan_kernel(const int32_t* _
     }
 }
 
+#if !defined(__HIPCC__)
+// resident_hits_plan_kernel and elementwise.cu's doorbell_publish_res_kernel in one launch: threads 0..127 group the resident
+// entries (the same plan, entry for entry) while the others copy the activation rows to the host, and the ring comes last, so the
+// residency table is read before the host can answer.
+__global__ void __launch_bounds__(1024) doorbell_hits_plan_kernel(const float* __restrict__ x, int nx, float* x_out, int32_t* ids_out,
+                                                                  uint32_t* seq, const int32_t* __restrict__ ids, int n, int k,
+                                                                  const int32_t* __restrict__ res, int n_expert,
+                                                                  const uint8_t* cache_base, const unsigned long long* slot_off,
+                                                                  long long blob, int32_t* __restrict__ pl, long long capx, int fence_after) {
+    constexpr int NT = 128, NW = NT / 32;
+    __shared__ int32_t s_ids[NT];
+    __shared__ int32_t s_excl[NT];
+    __shared__ int32_t s_wsum[NW];
+    const int tid = threadIdx.x;
+    int32_t eid = -1, slot = -1;
+    int miss = 0;
+    if (tid < NT) {
+        if (tid < n) {
+            eid = ids[tid];
+            ids_out[tid] = eid;
+            slot = (eid >= 0 && eid < n_expert) ? res[eid] : -1;
+            miss = slot < 0;
+        }
+        s_ids[tid] = slot >= 0 ? eid : -1;
+    }
+    const int any_miss = __syncthreads_or(miss);
+    const bool hit = slot >= 0;
+    int first_j = tid, rank_in_group = 0;
+    bool is_first = false;
+    if (tid < NT) {
+        int count_same = 0;
+        if (hit) {
+            for (int j = 0; j < n; ++j) {
+                if (s_ids[j] == eid) {
+                    if (j < first_j) first_j = j;
+                    if (j < tid) ++rank_in_group;
+                    ++count_same;
+                }
+            }
+        }
+        is_first = hit && first_j == tid;
+        const int my_pack = ((is_first ? count_same : 0) << 16) | (is_first ? 1 : 0);
+        const int lane = tid & 31;
+        int pref = my_pack;
+#pragma unroll
+        for (int d = 1; d < 32; d <<= 1) {
+            const int up = __shfl_up_sync(0xffffffffu, pref, d);
+            if (lane >= d) pref += up;
+        }
+        s_excl[tid] = pref - my_pack;
+        if (lane == 31) s_wsum[tid >> 5] = pref;
+    } else if (any_miss) {
+        for (int i = tid - NT; i < nx; i += 1024 - NT) x_out[i] = x[i];
+    }
+    __syncthreads();
+    if (tid < NT) {
+        int32_t* counts = pl;
+        int32_t* start = pl + 4;
+        int32_t* dst = start + capx + 1;
+        int32_t* tok = dst + capx;
+        const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+        unsigned long long* ptr = (unsigned long long*) (pl + ptr_off);
+        int32_t* start2 = pl + ptr_off + 4 * capx;
+        if (is_first) {
+            int tot = s_excl[tid];
+#pragma unroll
+            for (int w = 0; w < NW; ++w)
+                if (w < (tid >> 5)) tot += s_wsum[w];
+            const int grp_idx = tot & 0xffff;
+            ptr[grp_idx] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+            start[grp_idx] = tot >> 16;
+        }
+        if (hit) {
+            int fj_tot = s_excl[first_j];
+#pragma unroll
+            for (int w = 0; w < NW; ++w)
+                if (w < (first_j >> 5)) fj_tot += s_wsum[w];
+            const int out_idx = (fj_tot >> 16) + rank_in_group;
+            dst[out_idx] = tid;
+            tok[out_idx] = tid / k;
+        }
+        if (tid == 0) {
+            int tot = 0;
+#pragma unroll
+            for (int w = 0; w < NW; ++w) tot += s_wsum[w];
+            start[tot & 0xffff] = tot >> 16;
+            start2[0] = tot >> 16;
+            counts[0] = tot & 0xffff;
+            counts[1] = tot >> 16;
+            counts[2] = 0;
+        }
+    }
+    if (any_miss || tid < n) __threadfence_system();
+    __syncthreads();
+    if (tid == 0) {
+        *(volatile uint32_t*) seq = *(volatile uint32_t*) seq + 1u;
+        if (fence_after) __threadfence_system();
+    }
+}
+#endif
+
 template <int NT>
 __global__ void __launch_bounds__(NT) route_tail_renorm_kernel(const int32_t* __restrict__ ids, float* __restrict__ w,
                                                                const int32_t* __restrict__ res, int n_tok, int k,
@@ -5429,6 +5530,22 @@ void resident_hits_plan(const int32_t* ids, int n_entries, int k, const int32_t*
             ids, n_entries, k, res_layer, n_expert, cache_base, slot_off, blob, plan, capx);
     }
     check("resident_hits_plan");
+}
+bool doorbell_hits_plan(const float* x, int64_t nx, float* x_out, int32_t* ids_out, uint32_t* d_seq, const int32_t* ids, int n_entries,
+                        int k, const int32_t* res_layer, int n_expert, const uint8_t* cache_base, const unsigned long long* slot_off,
+                        long long blob, int32_t* plan, long long capx, void* stream) {
+#if defined(__HIPCC__)
+    (void) x; (void) nx; (void) x_out; (void) ids_out; (void) d_seq; (void) ids; (void) n_entries; (void) k; (void) res_layer; (void) n_expert;
+    (void) cache_base; (void) slot_off; (void) blob; (void) plan; (void) capx; (void) stream;
+    return false;
+#else
+    if (n_entries <= 0 || n_entries > 128 || n_entries > capx || res_layer == nullptr) return false;
+    static const int fence_after = [] { const char* e = std::getenv("STRATA_PEER_AUTONOMOUS"); return (e != nullptr && std::atoi(e) != 0) ? 1 : 0; }();
+    doorbell_hits_plan_kernel<<<1, 1024, 0, (cudaStream_t) stream>>>(x, (int) nx, x_out, ids_out, d_seq, ids, n_entries, k, res_layer, n_expert,
+                                                                     cache_base, slot_off, blob, plan, capx, fence_after);
+    check("doorbell_hits_plan");
+    return true;
+#endif
 }
 void resident_plan_pcie(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                         const uint8_t* cache_base, const unsigned long long* slot_off, long long blob,

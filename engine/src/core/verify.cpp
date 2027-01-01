@@ -5412,7 +5412,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #ifdef STRATA_WITH_LOOP
             layer_res = doorbell_res_ptr(layer_res, loop_on, pass, fetch_admit_active_);
 #endif
-            if (dev_hits)
+            bool plan_belled = false;   // the plan and the doorbell went out as one launch
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+            if (dev_hits && !dev_pcie && strata::core::device_hits_async_on() && remote_opt_ == nullptr && !always_publish_ &&
+                layer_res == hits_.d_res + l * g.n_expert)
+                plan_belled = doorbell_hits_plan(xm, (int64_t) n * N, m_x_ + tb * N, m_ids_ + tb * K, m_seq_, ids_ + tb * K, n * (int) K, (int) K,
+                                                 layer_res, (int) g.n_expert, hits_.cache_base, slot_off_d_, (long long) hits_.blob,
+                                                 plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, cs);
+#endif
+            if (plan_belled)
+                strata::dispatch::note("router layer: hit plan in the doorbell's launch");
+            else if (dev_hits)
                 resident_hits_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                                    hits_.cache_base, slot_off_d_, (long long) hits_.blob,
                                    plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, cs);
@@ -5435,7 +5445,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
             // #578: the helper GPUs reduce with the routing weights - publish them; set_always_publish: the rows
             // whatever the device's residency table says (pipelined windows)
-            if (dev_pcie) {
+            if (plan_belled) {
+            } else if (dev_pcie) {
                 doorbell_publish_skip(xm, ids_ + tb * K, (int64_t) n * N, (int64_t) n * K,
                                       m_x_ + tb * N, m_ids_ + tb * K, m_seq_, skip_ + grp, ring, cs);
             } else if (remote_opt_ || always_publish_)
