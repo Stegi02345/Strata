@@ -3133,6 +3133,20 @@ bool adapt_evict_sync() {
     return v;
 }
 
+/// STRATA_ADAPT_ASYNC_PATCH=1 (opt-in): --adapt-async's table changes go up with the next window's launch.
+bool apatch_env() {
+    static const bool v = [] { const char* e = ::strata::program::RuntimeConfig::value("STRATA_ADAPT_ASYNC_PATCH"); return e != nullptr && std::atoi(e) != 0; }();
+    return v;
+}
+
+/// STRATA_ADAPT_IN_DRAFT (opt-in, with STRATA_ADAPT_ASYNC_PATCH=1, arena only): the step of --adapt-async between two windows runs
+/// while the DFlash2 draft is on the card.  1: its copies start once the draft is back, 2: at once.  STRATA_AB can name it (0 against 1).
+int adapt_in_draft_mode() {
+    static const int v = [] { const char* e = ::strata::program::RuntimeConfig::value("STRATA_ADAPT_IN_DRAFT"); return e != nullptr ? std::atoi(e) : 0; }();
+    static const bool ab = strata::core::ab_names("STRATA_ADAPT_IN_DRAFT");
+    return ab ? strata::core::ab_side().load() : v;
+}
+
 /// STRATA_DF2_EARLY=1 (opt-in, STRATA_AB can name it): the next DFlash2 draft starts before the window's commit and output.
 bool df2_early_on() {
     static const bool v = [] { const char* e = ::strata::program::RuntimeConfig::value("STRATA_DF2_EARLY"); return e != nullptr && std::atoi(e) != 0; }();
@@ -24357,8 +24371,13 @@ int main(int argc, char** argv) {
         constexpr size_t kResPatchCap = 16384;
         std::vector<int> res_devs{-1};
         for (auto& st : stages) res_devs.push_back(st->dev);
-        int32_t* res_pairs = (serial_windows && (drive.d.fetch_admit > 0 || drive.d.evict_sync))
+        // STRATA_ADAPT_ASYNC_PATCH=1 (opt-in, STRATA_AB can name it): the steps of --adapt-async reach the device's table through this
+        // patch as well, instead of one blocking upload of the whole table a step between two windows.
+        const bool apatch_want = o.adapt_async && serial_windows && stages.empty() && !reference_slots && d_res != nullptr &&
+                                 (apatch_env() || strata::core::ab_names("STRATA_ADAPT_ASYNC_PATCH"));
+        int32_t* res_pairs = (serial_windows && (drive.d.fetch_admit > 0 || drive.d.evict_sync || apatch_want))
                                  ? res_pairs_alloc(kResPatchCap, res_devs) : nullptr;
+        const bool apatch = apatch_want && res_pairs != nullptr;
         res_patch_ready = res_pairs != nullptr;
         auto res_sync = [&](bool check, std::string& e) -> bool {
             if (drive.d.res_dirty) {
@@ -24428,7 +24447,7 @@ int main(int argc, char** argv) {
                 }
                 return !res_checking || res_sync(true, e);
             });
-        } else if (serial_windows && (drive.d.fetch_admit > 0 || drive.d.evict_sync || res_checking)) {
+        } else if (serial_windows && (drive.d.fetch_admit > 0 || drive.d.evict_sync || apatch || res_checking)) {
             ver.set_pre_launch([&](cudaStream_t, std::string& e) { return res_sync(res_checking, e); });
             for (auto& st : stages) st->ver.set_pre_launch([&](cudaStream_t, std::string& e) { return res_sync(false, e); });
             if (drive.d.evict_sync && adapt_evict_sync())
@@ -25041,6 +25060,9 @@ int main(int argc, char** argv) {
             a_rng.next_batch(aswaps.size(), a_batch);
             ajob->post(a_copy_in);
         };
+        bool a_hold = false, a_held = false;   // STRATA_ADAPT_IN_DRAFT=1: a step beside the draft leaves its copies to a_post_held
+        auto a_post = [&]() { if (a_hold) a_held = true; else a_post_batch(); };
+        auto a_post_held = [&]() { if (a_held) { a_held = false; a_post_batch(); } };
         auto a_stage_in = [&]() {   // step 2's host part on the job thread (the pipelined loop: a_in queues the copies)
             for (ASwap& w : aswaps) w.from = a_from(w);
         };
@@ -25086,6 +25108,22 @@ int main(int argc, char** argv) {
             astate = AState::CopyBack;
             for (int st = 0; st < (int) ahomes.size(); ++st) a_gap(st);
         };
+        // a step's changed entries: to the next window's pre-launch patch (STRATA_ADAPT_ASYNC_PATCH), or the whole table now.  A drain
+        // uploads: what follows it (a prompt) reads the table without that hook.
+        auto apatch_now = [&]() {
+            return apatch && (strata::core::ab_names("STRATA_ADAPT_ASYNC_PATCH") ? strata::core::ab_side().load() != 0 : apatch_env());
+        };
+        auto a_table = [&](bool drain, bool in) {
+            if (!drain && apatch_now()) {
+                const size_t lo = in ? a_rng.landed_begin(false) : 0, hi = in ? a_rng.landed_end(false, aswaps.size()) : aswaps.size();
+                for (size_t i = lo; i < hi; ++i)
+                    drive.d.res_dirty_idx.push_back((int32_t) (aswaps[i].layer * g.n_expert + (in ? aswaps[i].in : aswaps[i].out)));
+                drive.d.res_dirty = true;
+            } else if (res_upload() == cudaSuccess && apatch) {
+                drive.d.res_dirty = false;
+                drive.d.res_dirty_idx.clear();
+            }
+        };
         // between windows: `drain` finishes the round in flight and starts none; `count` false (the pipelined loop
         // between verdicts) moves it on without counting a window.  False when a copy failed.
         auto adapt_tick = [&](bool drain, bool count = true) -> bool {
@@ -25098,6 +25136,10 @@ int main(int argc, char** argv) {
                 if (a_err.load()) return false;
                 switch (astate) {
                 case AState::Idle:
+                    if (drain && apatch && drive.d.res_dirty && res_upload() == cudaSuccess) {
+                        drive.d.res_dirty = false;
+                        drive.d.res_dirty_idx.clear();
+                    }
                     if (drain || tier_rests() || a_win - a_last < (int64_t) o.adapt_every) return true;
                     a_last = a_win;
                     ++a_rounds;
@@ -25163,9 +25205,9 @@ int main(int argc, char** argv) {
                         a_rng.whole_round(aswaps.size());
                         ajob->post(a_stage_in);
                     } else {
-                        res_upload();
+                        a_table(drain, false);
                         a_rng.clear();
-                        a_post_batch();
+                        a_post();
                     }
                     astate = AState::SwapIn;
                     if (!drain) return true;
@@ -25181,11 +25223,11 @@ int main(int argc, char** argv) {
                         srcp->release(w.layer, w.in);
                     }
                     if (pl) a_res_dirty = true;
-                    else res_upload();
+                    else a_table(drain, true);
                     a_swapped += (int64_t) (a_rng.landed_end(pl, aswaps.size()) - a_rng.landed_begin(pl));
                     if (!pl && a_rng.more(aswaps.size())) {   // the arena's cap: the next batch goes now
                         for (AHome& h : ahomes) h.used = false;
-                        a_post_batch();
+                        a_post();
                         if (!drain) return true;
                         continue;
                     }
@@ -38831,7 +38873,19 @@ int main(int argc, char** argv) {
             int64_t dfr_pos = 0;
             int32_t dfr_anchor = 0;
             bool df2_launched = false;    // STRATA_DF2_EARLY: this round's draft is on the card already
-            int64_t n_df2_early = 0;
+            bool adapt_ticked = false;    // STRATA_ADAPT_IN_DRAFT: the next window's tick of the asynchronous tier is done
+            int64_t n_df2_early = 0, n_adapt_beside = 0;
+            auto adapt_beside = [&]() -> bool {   // while the draft is on the card
+                const int mode = adapt_in_draft_mode();
+                if (mode == 0 || !ajob || !a_inline || a_pl_idle || !apatch_now() || adapt_ticked) return true;
+                a_hold = mode == 1;
+                const bool ok = adapt_tick(false);
+                a_hold = false;
+                adapt_ticked = true;
+                ++n_adapt_beside;
+                if (!ok) err = "an adaptive refill failed";
+                return ok;
+            };
             // a long suffix match (or ShadowSam json/diff match >= shadow_skip_min, or R9700 high-certainty SAM fast-skip):
             // the next round's DFlash2 draft is deferred to that round's start (spec/window_rule.hpp)
             auto defer_df2 = [&](int a_) -> bool {
@@ -39602,7 +39656,8 @@ int main(int argc, char** argv) {
                 } else {
                     if (!df2_launched && (tp == nullptr || !df2.draft_launch(tp, a_ + 1, p, outv[(size_t) a_], err))) return false;
                     df2_launched = false;
-                    if (!df2.draft_finish(dd, pp, err)) return false;
+                    if (!adapt_beside() || !df2.draft_finish(dd, pp, err)) return false;
+                    a_post_held();
                 }
                 const double b1m_srv = std::chrono::duration<double, std::milli>(Clock::now() - tb1_0).count();
                 tr_b1_ms += b1m_srv;
@@ -40659,7 +40714,12 @@ int main(int argc, char** argv) {
                         if (file_left > 0) { --file_left; src.replace_resident(x.layer, x.in, x.out); }
                     }
                 }
-                if (!adapt_tick(false)) {   // --adapt-async: the round in flight moves on a step when it can
+#if defined(STRATA_HAVE_DFLASH2)
+                const bool ticked = std::exchange(adapt_ticked, false);   // beside the draft already (STRATA_ADAPT_IN_DRAFT)
+#else
+                const bool ticked = false;
+#endif
+                if (!ticked && !adapt_tick(false)) {   // --adapt-async: the round in flight moves on a step when it can
                     std::printf("ERR an adaptive refill failed\n");
                     return 1;
                 }
@@ -41542,9 +41602,9 @@ int main(int argc, char** argv) {
             }
             if (strata::core::ab_on() && dec_windows > 0) ab_rounds.report();
 #if defined(STRATA_HAVE_DFLASH2)
-            if (dec_timing && dec_windows > 0 && n_df2_early > 0)
-                std::fprintf(stderr, "strata serve: of %lld windows, %lld drafts launched before the commit\n",
-                             (long long) dec_windows, (long long) n_df2_early);
+            if (dec_timing && dec_windows > 0 && (n_df2_early > 0 || n_adapt_beside > 0))
+                std::fprintf(stderr, "strata serve: of %lld windows, %lld drafts launched before the commit, %lld refill steps beside a draft\n",
+                             (long long) dec_windows, (long long) n_df2_early, (long long) n_adapt_beside);
 #endif
             if (dec_timing && dec_windows > 0) {
                 const DecSnap d1 = dec_snap();
