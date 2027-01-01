@@ -22074,6 +22074,14 @@ int main(int argc, char** argv) {
         auto spill_write = [&](const strata::core::SavedConversation& img, const char* why, bool foreground = false) -> uint64_t {
 #endif
             try {
+#if defined(STRATA_Q4_LITE)
+                // #12745: refuse to persist a snapshot whose float32 running state contains NaN/Inf.
+                if (!strata::core::saved_conversation_is_finite(img)) {
+                    std::fprintf(stderr, "strata serve: conversation cache: refusing to spill %zu tokens (%s) to SSD: "
+                                         "non-finite running state detected (#12745)\n", img.live.ids.size(), why);
+                    return 0;
+                }
+#endif
                 std::string e;
                 uint64_t serial = 0;
                 const auto t0 = Clock::now();
@@ -33244,9 +33252,19 @@ int main(int argc, char** argv) {
                         bool ram_short = false;
                         if (strata::core::conversation_session_read_limits(limits, active_ss(0), g, use_mtp ? &active_mtp().kv_state() : nullptr,
                                 (uint64_t) o.max_context, (uint64_t) std::max(o.prompt_cache, 1), why) &&
-                            spill.take_serial(sp.serial, *spill_id, limits, image, why, &ram_short))
+                            spill.take_serial(sp.serial, *spill_id, limits, image, why, &ram_short)) {
+#if defined(STRATA_Q4_LITE)
+                            // #12745: reject and purge any persisted SSD snapshot whose float32 state is non-finite.
+                            if (!strata::core::saved_conversation_is_finite(image)) {
+                                why = "non-finite running state in persisted spill snapshot (discarded)";
+                                spill.drop_serial(sp.serial);
+                            } else {
+                                from_ssd = true;
+                            }
+#else
                             from_ssd = true;
-                        else if (!ram_short)
+#endif
+                        } else if (!ram_short)
                             spill.drop_serial(sp.serial);   // (limits that cannot be formed: the entry cannot be read here either)
                         else
                             why += "; kept on the SSD tier for a later request";
