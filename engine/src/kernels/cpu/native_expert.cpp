@@ -1,6 +1,7 @@
 // Native (GGUF-form) experts: ggml activation quantizers and format-specific CPU row kernels.
 // Default keeps the existing dispatch. WindowInvariant preserves that dispatch's single-token arithmetic
 // while retaining shared weight decoding where the grouped kernel gives the same result.
+#include "strata/core/ab_toggle.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/core/rdna23_opt.hpp"
 #include "strata/quant/dot_x4_policy.hpp"
@@ -596,6 +597,15 @@ void act_dump_record(int layer, int kind, const float* v, int64_t n) {
 }
 }  // namespace
 
+// STRATA_IQ_SB=1 (default off): one token of an i-quant expert on AVX2 takes the rows that unpack several blocks ahead of their
+// dots (iq_sb_avx2.inl), the same bits as the quant layer's one-token dot.
+static bool iq_sb_on() {
+    static const bool avx2 = cpu_avx2_ok() && !cpu_avx512_ok() && flavour_avx2() && !flavour_avx512();
+    static const bool ab = strata::core::ab_names("STRATA_IQ_SB");
+    static const bool env = [] { const char* v = std::getenv("STRATA_IQ_SB"); return v != nullptr && v[0] == '1'; }();
+    return avx2 && (ab ? strata::core::ab_side().load(std::memory_order_relaxed) != 0 : env);
+}
+
 void native_quant_act(const NativeFmt& f, const float* x, void* dst) {
 #if defined(STRATA_HAVE_Q4S)
     if (f.gu_type == strata::core::kNativeTypeQ4s) {
@@ -706,6 +716,10 @@ void native_gu_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* co
         const char* v = std::getenv("STRATA_CPU_IQ_ALL_EXACT1");
         return v && v[0] == '1' && v[1] == 0 && flavour_avx2() && !flavour_avx512();
     }();
+    if (nt == 1 && nt < native_gu_mt_min(f.gu_type) && f.tail_off == 0 && iq_sb_on() && iq_sb_supported(f.gu_type, (int) f.n_embd)) {
+        iq_sb_gu_rows_one(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act[0], ff[0], r0, r1);
+        return;
+    }
     // only where ggml's dot runs today (below the #152 multi-token rule): with STRATA_IQ_MT_MIN=1 a lone token keeps the
     // multi-token kernel, so a token's rows still do not depend on how many tokens share its expert
     if (exact_one && nt == 1 && nt < native_gu_mt_min(f.gu_type) && avx2 && !cpu_avx512_ok() &&
@@ -1109,6 +1123,10 @@ void native_down_rows_impl(const NativeFmt& f, const uint8_t* blob, const void* 
             mt->fn(n, blob + f.down_off, f.d_row, hq, nt, out, r0, r1, sd);
             return;
         }
+    }
+    if (nt == 1 && f.tail_off == 0 && iq_sb_on() && iq_sb_supported(f.d_type, n)) {
+        iq_sb_rows_one(f.d_type, blob + f.down_off, f.d_row, n, hq[0], out[0], r0, r1);
+        return;
     }
     static const bool avx2_iq_down = cpu_avx2_ok() && std::getenv("STRATA_NO_IQ256") == nullptr;
     if (avx2_iq_down && nt >= 2 && f.tail_off == 0 &&

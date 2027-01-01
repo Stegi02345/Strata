@@ -25,7 +25,7 @@
 #else
 #define STRATA_HC_READ_BUILD 0
 #endif
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 #define STRATA_HC_READ_BODY 1
 #else
 #define STRATA_HC_READ_BODY 0   // code for older cards: empty kernels, which the host never launches
@@ -62,6 +62,7 @@ __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_grou
 template <int PENDING>
 __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(PENDING) : "memory"); }
 
+#if __CUDA_ARCH__ >= 900
 __device__ __forceinline__ void cl_arrive() { asm volatile("barrier.cluster.arrive.release.aligned;\n" ::: "memory"); }
 __device__ __forceinline__ void cl_wait() { asm volatile("barrier.cluster.wait.acquire.aligned;\n" ::: "memory"); }
 template <typename U>
@@ -70,6 +71,12 @@ __device__ __forceinline__ U* cl_at(U* p, unsigned rank) {   // the same shared 
     asm volatile("mapa.u64 %0, %1, %2;\n" : "=l"(o) : "l"((uint64_t) p), "r"(rank));
     return reinterpret_cast<U*>(o);
 }
+#else   // sm_80 .. sm_89 have no clusters: the host never launches the cluster forms there
+__device__ __forceinline__ void cl_arrive() {}
+__device__ __forceinline__ void cl_wait() {}
+template <typename U>
+__device__ __forceinline__ U* cl_at(U* p, unsigned) { return p; }
+#endif
 #endif
 
 // The thread's and the block's numbers read again: a value that is needed only behind a long product must not keep a register through it.

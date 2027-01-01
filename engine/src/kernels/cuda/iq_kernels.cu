@@ -4,6 +4,7 @@
 // (ggml/src/ggml-cuda/vecdotq.cuh, dequantize.cuh, quantize.cu at the commit in third_party/ggml/VERSION.txt;
 // MIT license, third_party/ggml/LICENSE).  The block structs and codebook grids come from its ggml-common.h,
 // included unchanged.
+#include "strata/core/ab_toggle.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/window_limits.hpp"
 #include "strata/kernels/nvfp4_decode_sm120.hpp"
@@ -1223,6 +1224,8 @@ template<int TY> inline bool split_off() {
     if constexpr (!kq_type<TY>) {
         return false;
     } else {
+        static const bool ab = strata::core::ab_names("STRATA_KQ_SPLIT");
+        if (ab) return strata::core::ab_side().load() == 0;
         const int env = kq_split_env();
         if (env >= 0) return env == 0;
         return !strata::core::rdna23_active();

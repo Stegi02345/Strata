@@ -214,6 +214,9 @@ bool iq128_down_supported(int ggml_type) noexcept { return false; }
 void iq128_gu_rows(int ggml_type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt, float* const* ff, int r0, int r1) { cpu_kernel_unreachable("iq128_gu_rows"); }
 bool iq128_supported(int ggml_type) noexcept { return false; }
 void iq256_gu_rows_exact_one(int ggml_type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* act, float* ff, int r0, int r1) { cpu_kernel_unreachable("iq256_gu_rows_exact_one"); }
+bool iq_sb_supported(int ggml_type, int n) noexcept { return false; }
+void iq_sb_rows_one(int ggml_type, const uint8_t* w, size_t row_bytes, int n, const void* act, float* out, int r0, int r1) { cpu_kernel_unreachable("iq_sb_rows_one"); }
+void iq_sb_gu_rows_one(int ggml_type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* act, float* ff, int r0, int r1) { cpu_kernel_unreachable("iq_sb_gu_rows_one"); }
 bool nvfp4_256_fits(int n) { return false; }
 void nvfp4_256_gu_rows(const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* const* act, int nt, float* const* ff, int r0, int r1, float s_gate, float s_up) { cpu_kernel_unreachable("nvfp4_256_gu_rows"); }
 void nvfp4_256_rows(const uint8_t* w, size_t row_bytes, int n, const void* const* act, int nt, float* const* out, int r0, int r1, float scale) { cpu_kernel_unreachable("nvfp4_256_rows"); }

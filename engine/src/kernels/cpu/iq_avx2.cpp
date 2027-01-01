@@ -495,6 +495,36 @@ void iq256_gu_rows_exact_one(int type, const uint8_t* blob, size_t gu_row, size_
     }
 }
 
+namespace {
+#include "iq_sb_avx2.inl"
+}  // namespace
+
+bool iq_sb_supported(int type, int n) noexcept {
+    return (type == 16 || type == 17 || type == 18 || type == 21 || type == 22) && n > 0 && n % QK_K == 0 && n / QK_K <= kSbBlocks;
+}
+
+void iq_sb_rows_one(int type, const uint8_t* w, size_t row_bytes, int n, const void* act, float* out, int r0, int r1) {
+    const auto* y = (const block_q8_K*) act;
+    const int nb = n / QK_K;
+    if (type == 16) sb_rows<16>(w, row_bytes, nb, y, out, r0, r1);
+    else if (type == 17) sb_rows<17>(w, row_bytes, nb, y, out, r0, r1);
+    else if (type == 18) sb_rows<18>(w, row_bytes, nb, y, out, r0, r1);
+    else if (type == 21) sb_rows<21>(w, row_bytes, nb, y, out, r0, r1);
+    else if (type == 22) sb_rows<22>(w, row_bytes, nb, y, out, r0, r1);
+}
+
+void iq_sb_gu_rows_one(int type, const uint8_t* blob, size_t gu_row, size_t up_off, int n, const void* act, float* ff,
+                       int r0, int r1) {
+    constexpr int kTile = 16;   // gate rows, then the up rows of the same outputs
+    float g[kTile], u[kTile];
+    for (int a = r0; a < r1; a += kTile) {
+        const int m = r1 - a < kTile ? r1 - a : kTile;
+        iq_sb_rows_one(type, blob + (size_t) a * gu_row, gu_row, n, act, g, 0, m);
+        iq_sb_rows_one(type, blob + up_off + (size_t) a * gu_row, gu_row, n, act, u, 0, m);
+        for (int i = 0; i < m; ++i) ff[a + i] = (g[i] / (1.f + std::exp(-g[i]))) * u[i];
+    }
+}
+
 int iq256_variant() noexcept {
     // STRATA_IQ256_GATHER=0/1 for every core; unset, where the calling thread's core gathers faster (per thread: a
     // hybrid CPU's pool runs on P- and E-cores).  AVX-VNNI where cpu_avxvnni_ok().  The same bits either way.
