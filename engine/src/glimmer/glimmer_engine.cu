@@ -4270,15 +4270,13 @@ struct GlimmerEngine::Impl {
                 continue;
             }
             GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[c.dev].stream));
-            cudaFree(c.mat->d_ptr);
+            model.replace_gpu_alloc(c.dev, c.mat->d_ptr, d_r4, raw_b, alloc_b); // keeps the list free_all() walks in step
             c.mat->d_ptr = d_r4;
             c.mat->d_repack = nullptr;
             c.mat->repack_bytes = 0;
             c.mat->repack_mode = c.mode;
             c.mat->sm86_tiled_kind = tiled86::kR4;
             c.mat->bytes = alloc_b;
-            if (alloc_b >= raw_b) model.vram_bytes[c.dev] += (alloc_b - raw_b);
-            else if (model.vram_bytes[c.dev] >= (raw_b - alloc_b)) model.vram_bytes[c.dev] -= (raw_b - alloc_b);
             budget[c.dev] -= net_b;
             inplace_net_bytes += net_b;
             ++repacked_r4t_inplace;
