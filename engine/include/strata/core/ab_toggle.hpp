@@ -7,7 +7,7 @@
 // captured are kept twice.  After the NCX_AB switch of the Nemochonk engine (commit a23272e96).
 //
 // Switches that can be named: STRATA_IQ_SB (CPU rows), STRATA_KQ_SPLIT (graph), STRATA_HC_FAST (graph, 0 against 6),
-// STRATA_DOORBELL_STORE (graph).
+// STRATA_DOORBELL_STORE (graph) and STRATA_DF2_EARLY (the decode loop).
 #pragma once
 #include <algorithm>
 #include <atomic>

@@ -3133,6 +3133,13 @@ bool adapt_evict_sync() {
     return v;
 }
 
+/// STRATA_DF2_EARLY=1 (opt-in, STRATA_AB can name it): the next DFlash2 draft starts before the window's commit and output.
+bool df2_early_on() {
+    static const bool v = [] { const char* e = ::strata::program::RuntimeConfig::value("STRATA_DF2_EARLY"); return e != nullptr && std::atoi(e) != 0; }();
+    static const bool ab = strata::core::ab_names("STRATA_DF2_EARLY");
+    return ab ? strata::core::ab_side().load() != 0 : v;
+}
+
 /// STRATA_ADAPT_CHECKRES=1: before a verify window, the device's residency table read back into `back` and
 /// compared with the host's (the pool's plan); the mismatched entries, the first ones reported.
 int64_t res_check(const int32_t* d_res, const std::vector<int32_t>& host_res, std::vector<int32_t>& back,
@@ -38823,6 +38830,8 @@ int main(int argc, char** argv) {
             int dfr_n = 0;
             int64_t dfr_pos = 0;
             int32_t dfr_anchor = 0;
+            bool df2_launched = false;    // STRATA_DF2_EARLY: this round's draft is on the card already
+            int64_t n_df2_early = 0;
             // a long suffix match (or ShadowSam json/diff match >= shadow_skip_min, or R9700 high-certainty SAM fast-skip):
             // the next round's DFlash2 draft is deferred to that round's start (spec/window_rule.hpp)
             auto defer_df2 = [&](int a_) -> bool {
@@ -39591,7 +39600,9 @@ int main(int argc, char** argv) {
                         for (int j = 0; j < mtp_got; ++j) mtp.last_top4(j, mtp_t4 + j * 4, mtp_p4 + j * 4);
                     }
                 } else {
-                    if (tp == nullptr || !df2.draft(tp, a_ + 1, p, outv[(size_t) a_], dd, pp, err)) return false;
+                    if (!df2_launched && (tp == nullptr || !df2.draft_launch(tp, a_ + 1, p, outv[(size_t) a_], err))) return false;
+                    df2_launched = false;
+                    if (!df2.draft_finish(dd, pp, err)) return false;
                 }
                 const double b1m_srv = std::chrono::duration<double, std::milli>(Clock::now() - tb1_0).count();
                 tr_b1_ms += b1m_srv;
@@ -40883,6 +40894,45 @@ int main(int argc, char** argv) {
                     auto usnap = snapshot_usage();
                     adapt_thr = std::thread([&, u = std::move(usnap)] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(u); });
                 }
+                // what this window teaches the lookup (before its tokens join the history)
+                auto sfx_learn = [&]() {
+                    if (from_sfx && sfx_on) sfx.observe(std::max(0, T - 1 - sfx_pad), a);
+                    else if (sfx_on && !first_window) {
+                        if (sfx.series_counter_enabled() && srv_bw_prov.tail_src == strata::spec::kSourceSeriesCounter) {
+                            const int sc_off = srv_bw_prov.pre_dc > 0 ? srv_bw_prov.b1 : (srv_bw_prov.b1 + srv_bw_prov.b2 + srv_bw_prov.b3);
+                            const int sc_prop = srv_bw_prov.pre_dc > 0 ? srv_bw_prov.pre_dc : srv_bw_prov.tail;
+                            if (sc_prop > 0 && a >= sc_off) sfx.observe(sc_prop, std::min(sc_prop, a - sc_off), strata::spec::kSourceSeriesCounter);
+                        }
+                        sfx.tick_raw_guard_round();
+                    }
+                };
+                bool early = false, early_deferred = false;   // the lookup has this window's tokens, and the draft is launched or deferred
+#if defined(STRATA_HAVE_DFLASH2)
+                // STRATA_DF2_EARLY=1: the next draft starts here, beside the commit and the output.  It reads the window's taps and the drafter's
+                // own ring, which neither of them writes.  Plain rounds only, and never the last one of a request.
+                if (df2_early_on() && use_df2 && req_df2 && !use_mtp && draft_on && !solo_mtp_oom_skip && !merged && !first_window && !srv_ubtree_req &&
+                    !srv_round_tree && !sam_fast_skip_round && !srv_gpu_sam_on && !batch_direct_slot && !pipe && !multi_gpu && n_stages == 1 && o.lookup_chain <= 0 &&
+                    !df2.sparse_kv_enabled() && ver.nonfinite_row() < 0 && !stop_req.load() && produced_n + a + 1 < cap_now() &&
+                    std::none_of(outv.begin(), outv.begin() + a + 1, [&](int32_t y) {
+                        return std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end(); })) {
+                    early = true;
+                    sfx_learn();
+                    if (sfx_on) for (int i = 0; i <= a; ++i) sfx.append(outv[(size_t) i]);
+                    df2.note_rows(window.data(), a + 1, p);
+                    early_deferred = defer_df2(a);
+                    if (!early_deferred) {
+                        const float* tp = flush_solo_df2(p) ? df2_win_taps(a + 1, err) : nullptr;
+                        if (tp == nullptr || !df2.draft_launch(tp, a + 1, p, outv[(size_t) a], err)) {
+                            exit_if_gpu_fatal(err);
+                            if (adapt_thr.joinable()) adapt_thr.join();
+                            std::printf("ERR %s\n", err.c_str());
+                            return 1;
+                        }
+                        df2_launched = true;
+                        ++n_df2_early;
+                    }
+                }
+#endif
                 bool commit_ok = false;
                 if (batch_direct_slot) {
                     std::vector<int> d_keep(bs.size(), 0);
@@ -40935,7 +40985,7 @@ int main(int argc, char** argv) {
                 // the window's first a + 1 tokens are in the session now (the last output is not: it is next x)
                 for (int i = 0; i <= a; ++i) consumed.push_back(window[(size_t) i]);
 #if defined(STRATA_HAVE_DFLASH2)
-                if (use_df2) df2.note_rows(window.data(), a + 1, p);
+                if (use_df2 && !early) df2.note_rows(window.data(), a + 1, p);
                 if (ver.qsa_sel_dev() != nullptr && ver.qsa_sel_cap() > 0) {
                     const int sel_row = srv_round_tree ? srv_tree_path[(size_t) a] : a;
                     const int32_t* sel_ptr = ver.qsa_sel_dev() + (size_t) sel_row * (size_t) ver.qsa_sel_cap();
@@ -40972,15 +41022,7 @@ int main(int argc, char** argv) {
                     if (req_mask && mask_stats) mk_take += a + 1;   // 3-4: adopted tokens per mask window
                     if (a >= 0 && a <= 32) ++tr_hist[a];
                     if (a >= 7) { ++tr_b1_d7_hit; tr_b2_tok_acc += (a - 7); }
-                if (from_sfx && sfx_on) sfx.observe(std::max(0, T - 1 - sfx_pad), a);
-                else if (sfx_on && !first_window) {
-                    if (sfx.series_counter_enabled() && srv_bw_prov.tail_src == strata::spec::kSourceSeriesCounter) {
-                        const int sc_off = srv_bw_prov.pre_dc > 0 ? srv_bw_prov.b1 : (srv_bw_prov.b1 + srv_bw_prov.b2 + srv_bw_prov.b3);
-                        const int sc_prop = srv_bw_prov.pre_dc > 0 ? srv_bw_prov.pre_dc : srv_bw_prov.tail;
-                        if (sc_prop > 0 && a >= sc_off) sfx.observe(sc_prop, std::min(sc_prop, a - sc_off), strata::spec::kSourceSeriesCounter);
-                    }
-                    sfx.tick_raw_guard_round();
-                }
+                    if (!early) sfx_learn();
 #if defined(STRATA_HAVE_DFLASH2)
                     if (sam_fast_skip_round) {
                         tr_sam_skip_acc += a;
@@ -41027,7 +41069,7 @@ int main(int argc, char** argv) {
                     strata::core::progress_beat();
                     ++produced_n;
                     if (sfx_on) {
-                        sfx.append(outv[(size_t) i]);
+                        if (!early) sfx.append(outv[(size_t) i]);
                         if (emit_n_gpu < 64) emit_toks_gpu[emit_n_gpu++] = outv[(size_t) i];
                     }
                     if (o.lookup_chain > 0) extra_sources_append(&outv[(size_t) i], 1);
@@ -41171,10 +41213,10 @@ int main(int argc, char** argv) {
                     return draft_mtp_only();
                 };
                 bool drafted = !draft_on || solo_mtp_oom_skip || eos || produced_n >= cap_now() ||
-                               (req_df2 ? ((!merged && defer_df2(a)) || draft_df2(a)) : draft_or_follow());
+                               (req_df2 ? ((early ? early_deferred : !merged && defer_df2(a)) || draft_df2(a)) : draft_or_follow());
 #else
                 bool drafted = !draft_on || solo_mtp_oom_skip || eos || produced_n >= cap_now() ||
-                               (req_df2 ? ((!merged && defer_df2(a)) || draft_df2(a)) : draft_mtp_only());
+                               (req_df2 ? ((early ? early_deferred : !merged && defer_df2(a)) || draft_df2(a)) : draft_mtp_only());
 #endif
 #ifdef STRATA_Q4_LITE
                 // F20 (#12170): on MTP cudaGraphInstantiate / draft allocation OOM (after MtpDrafter already
@@ -41499,6 +41541,11 @@ int main(int argc, char** argv) {
                 continue;
             }
             if (strata::core::ab_on() && dec_windows > 0) ab_rounds.report();
+#if defined(STRATA_HAVE_DFLASH2)
+            if (dec_timing && dec_windows > 0 && n_df2_early > 0)
+                std::fprintf(stderr, "strata serve: of %lld windows, %lld drafts launched before the commit\n",
+                             (long long) dec_windows, (long long) n_df2_early);
+#endif
             if (dec_timing && dec_windows > 0) {
                 const DecSnap d1 = dec_snap();
                 const double w = (double) dec_windows, L = (double) g.n_layers;
