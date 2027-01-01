@@ -444,6 +444,18 @@ inline void q5_1_dot_zen3_t(const uint8_t* xr, int nb, const void* const* act, f
 }
 
 #ifdef STRATA_Q4_LITE
+// STRATA_KQ_PF=<bytes> (default 0 = off): how far ahead the Q4_K / Q5_K strip kernels and the two-block Q6_K down rows
+// request their weights.  A cold expert is two short DRAM streams (gate, up) in 4 KiB pages.  Reads nothing: the same bits.
+inline int kq_pf_bytes() {
+    static const int v = [] { const char* e = std::getenv("STRATA_KQ_PF"); return e != nullptr ? std::atoi(e) : 0; }();
+    return v;
+}
+inline void kq_pf3(const uint8_t* p) {   // every line of a 144- or 176-byte block step
+    _mm_prefetch((const char*)p, _MM_HINT_T0);
+    _mm_prefetch((const char*)p + 64, _MM_HINT_T0);
+    _mm_prefetch((const char*)p + 128, _MM_HINT_T0);
+}
+
 // Up to 16 blocks (4096 values) per token. Reuse the Q8_K scale,
 // pair sums and aligned codes for every gate/up row in this worker's strip.
 template<int NT>
@@ -470,12 +482,13 @@ struct alignas(32) Zen3Q4KStrip {
 };
 
 template<int NT>
-inline void q4k_strip_dot_zen3(const uint8_t* xr, int nb, const Zen3Q4KStrip<NT>& y, float* result) {
+inline void q4k_strip_dot_zen3(const uint8_t* xr, int nb, const Zen3Q4KStrip<NT>& y, float* result, int pf) {
     __m256 acc[NT] = {};
     __m128 corr[NT] = {};
     const auto lowmask = _mm256_set1_epi8(15);
     for (int i = 0; i < nb; ++i) {
         const auto* xb = xr + size_t(i) * sizeof(block_q4_K);
+        if (pf > 0) kq_pf3(xb + pf);
         // Expand the 12 packed bytes into eight scales followed by eight minima.
         const auto h = _mm_loadu_si128((const __m128i*)(xb + offsetof(block_q4_K, scales)));
         const auto n = _mm_unpackhi_epi32(h, _mm_srli_epi16(h, 4));
@@ -525,9 +538,10 @@ inline void q4k_gu_chunk_zen3(const uint8_t* blob, size_t gu_row, size_t up_off,
         if (nb > 0 && nb <= Zen3Q4KStrip<NT>::max_blocks && r1 - r0 >= 8 && (NT > 1 || nb == 8)) {
             Zen3Q4KStrip<NT> a;
             a.pack(nb, act);
+            const int pf = kq_pf_bytes();
             for (int r = r0; r < r1; ++r) {
-                q4k_strip_dot_zen3<NT>(blob + size_t(r) * gu_row, nb, a, g);
-                q4k_strip_dot_zen3<NT>(blob + up_off + size_t(r) * gu_row, nb, a, u);
+                q4k_strip_dot_zen3<NT>(blob + size_t(r) * gu_row, nb, a, g, pf);
+                q4k_strip_dot_zen3<NT>(blob + up_off + size_t(r) * gu_row, nb, a, u, pf);
                 for (int t = 0; t < NT; ++t) ff[t][r] = (g[t] / (1.f + std::exp(-g[t]))) * u[t];
             }
             return;
@@ -566,7 +580,15 @@ template<int NT>
 inline void q6k_rows_chunk_zen3(const uint8_t* w, size_t row_bytes, int nb, const void* const* act,
                                 float* const* out, int r0, int r1) {
     float s[NT];
+#ifdef STRATA_Q4_LITE
+    const int pf = nb < 4 ? kq_pf_bytes() : 0;   // the dot's own prefetch (i + 3 < nb) never fires on a two-block row
+#endif
     for (int r = r0; r < r1; ++r) {
+#ifdef STRATA_Q4_LITE
+        if (pf > 0)
+            for (size_t o = 0; o < row_bytes; o += 64)
+                _mm_prefetch((const char*)(w + (size_t)r * row_bytes + (size_t)pf + o), _MM_HINT_T0);
+#endif
         q6k_dot_zen3_t<NT>(w + (size_t)r * row_bytes, nb, act, s);
         for (int t = 0; t < NT; ++t) out[t][r] = s[t];
     }
@@ -1051,13 +1073,14 @@ struct alignas(32) Q5KInputs {
 };
 
 template<int NT, int NB>
-inline void q5k_dot_zen3(const uint8_t* row, const Q5KInputs<NT, NB>& y, float* result) {
+inline void q5k_dot_zen3(const uint8_t* row, const Q5KInputs<NT, NB>& y, float* result, int pf) {
     static_assert(sizeof(block_q5_K) == 176);
     __m256 acc[NT] = {};
     float minimum[NT] = {};
     const auto low = _mm256_set1_epi8(15), fifth = _mm256_set1_epi8(16);
     for (int i = 0; i < NB; ++i) {
         const auto* xb = row + size_t(i) * sizeof(block_q5_K);
+        if (pf > 0) kq_pf3(xb + pf);
         // Unpack the 12 bytes into eight six-bit scales followed by eight minima.
         const auto h = _mm_loadu_si128((const __m128i*)(xb + offsetof(block_q5_K, scales)));
         const auto n = _mm_unpackhi_epi32(h, _mm_srli_epi16(h, 4));
@@ -1099,11 +1122,12 @@ template<int NT, int NB>
 void q5k_chunk_zen3(const uint8_t* blob, size_t stride, size_t up_off, const void* const* act,
                     float* const* out, int r0, int r1) {
     Q5KInputs<NT, NB> inputs(act);
+    const int pf = kq_pf_bytes();
     for (int r = r0; r < r1; ++r) {
         float dot[NT], up[NT];
         const auto* row = blob + size_t(r) * stride;
-        q5k_dot_zen3(row, inputs, dot);
-        if constexpr (NB == 8) q5k_dot_zen3(row + up_off, inputs, up);
+        q5k_dot_zen3(row, inputs, dot, pf);
+        if constexpr (NB == 8) q5k_dot_zen3(row + up_off, inputs, up, pf);
         for (int t = 0; t < NT; ++t) {
             if constexpr (NB == 8) out[t][r] = (dot[t] / (1.f + std::exp(-dot[t]))) * up[t];
             else out[t][r] = dot[t];
