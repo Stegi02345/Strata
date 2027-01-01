@@ -577,7 +577,7 @@ __global__ void doorbell_publish_kernel(const float* __restrict__ x, const int32
 
 __global__ void doorbell_publish_res_kernel(const float* __restrict__ x, const int32_t* __restrict__ ids,
                                             const int32_t* __restrict__ d_res, int n_expert, int n, int k,
-                                            float* x_out, int32_t* ids_out, uint32_t* seq, int fence_after) {
+                                            float* x_out, int32_t* ids_out, uint32_t* seq, int fence_after, uint32_t ring) {
     int any_miss = 0;
     if ((int) threadIdx.x < k) {
         const int32_t id = ids[threadIdx.x];
@@ -592,7 +592,8 @@ __global__ void doorbell_publish_res_kernel(const float* __restrict__ x, const i
     }
     __syncthreads();
     if (threadIdx.x == 0) {
-        *(volatile uint32_t*) seq = *(volatile uint32_t*) seq + 1u;
+        if (ring != 0) *(volatile uint32_t*) seq = ring;   // the step's own number: no read of host memory
+        else *(volatile uint32_t*) seq = *(volatile uint32_t*) seq + 1u;
         if (fence_after) __threadfence_system();
     }
 }
@@ -649,8 +650,16 @@ void doorbell_publish_res(const float* x, const int32_t* ids, const int32_t* d_r
                           float* x_out, int32_t* ids_out, uint32_t* d_seq, void* stream) {
     if (k > 1024) { std::fprintf(stderr, "doorbell_publish_res: k too large\n"); std::exit(1); }
     doorbell_publish_res_kernel<<<1, 1024, 0, (cudaStream_t) stream>>>(x, ids, d_res, n_expert, (int) n, (int) k,
-                                                                        x_out, ids_out, d_seq, doorbell_fence_after());
+                                                                        x_out, ids_out, d_seq, doorbell_fence_after(), 0u);
     check_launch("doorbell_publish_res");
+}
+
+void doorbell_publish_res_ring(const float* x, const int32_t* ids, const int32_t* d_res, int n_expert, int64_t n, int64_t k,
+                               float* x_out, int32_t* ids_out, uint32_t* d_seq, uint32_t ring, void* stream) {
+    if (k > 1024) { std::fprintf(stderr, "doorbell_publish_res_ring: k too large\n"); std::exit(1); }
+    doorbell_publish_res_kernel<<<1, 1024, 0, (cudaStream_t) stream>>>(x, ids, d_res, n_expert, (int) n, (int) k,
+                                                                        x_out, ids_out, d_seq, doorbell_fence_after(), ring);
+    check_launch("doorbell_publish_res_ring");
 }
 
 void doorbell_publish_skip(const float* x, const int32_t* ids, int64_t n, int64_t k,

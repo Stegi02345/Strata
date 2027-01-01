@@ -256,10 +256,11 @@ void resident_hits_plan(const int32_t* ids, int n_entries, int k, const int32_t*
                         const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
                         long long capx, void* stream);
 /// resident_hits_plan and doorbell_publish_res in one launch (STRATA_DEVICE_HITS_ASYNC=1, CUDA): the same plan, the same published bytes, the
-/// ring last.  `nx` floats of `x`; false (nothing launched) above 128 entries.
+/// ring last.  `nx` floats of `x`; false (nothing launched) above 128 entries.  `ring` not 0: stored as the sequence number instead of
+/// incrementing it over PCIe (STRATA_DOORBELL_STORE=1).
 bool doorbell_hits_plan(const float* x, int64_t nx, float* x_out, int32_t* ids_out, uint32_t* d_seq, const int32_t* ids, int n_entries,
                         int k, const int32_t* res_layer, int n_expert, const uint8_t* cache_base, const unsigned long long* slot_off,
-                        long long blob, int32_t* plan, long long capx, void* stream);
+                        long long blob, int32_t* plan, long long capx, void* stream, uint32_t ring = 0);
 /// Opt-in `STRATA_DEVICE_PCIE_FILL=1`: plans both resident VRAM hit groups (`ptr`/`start`) and up to `max_m`
 /// distinct pinned PCIe-only miss groups (`ptr2`/`start2`, `dst2[0..M-1] = 0`) on-device at fixed placement.
 /// Sets `*skip = ring` and `*dev_skip_host = 1` when all misses are pinned and `M <= max_m`; otherwise sets
