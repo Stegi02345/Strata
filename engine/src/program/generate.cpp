@@ -4753,6 +4753,16 @@ int main(int argc, char** argv) {
 #if defined(_WIN32)
     // #8286: keep Windows crash/error dialogs off for short probe & engine runs
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+    // Opt-in STRATA_PROCESS_PRIORITY=above|high: the priority class of this process.  The expert pool is one thread per core in lockstep, so
+    // one core taken by a desktop program holds up the whole layer.  The workers sleep 20 ms after their last batch, so an idle engine
+    // takes nothing from anyone.  Unset: the class the parent gave, as before.
+    if (const char* pc = ::strata::program::RuntimeConfig::value("STRATA_PROCESS_PRIORITY"); pc != nullptr && pc[0] != '\0') {
+        const DWORD want = std::strcmp(pc, "high") == 0 ? HIGH_PRIORITY_CLASS : std::strcmp(pc, "above") == 0 ? ABOVE_NORMAL_PRIORITY_CLASS : 0;
+        if (want == 0) std::fprintf(stderr, "strata generate: STRATA_PROCESS_PRIORITY=%s is not above or high; ignored\n", pc);
+        else if (!SetPriorityClass(GetCurrentProcess(), want) || GetPriorityClass(GetCurrentProcess()) != want)
+            std::fprintf(stderr, "strata generate: STRATA_PROCESS_PRIORITY=%s was not granted\n", pc);
+        else std::fprintf(stderr, "strata generate: process priority class: %s (STRATA_PROCESS_PRIORITY)\n", pc);
+    }
 #endif
     // A requested pipelined MTP window needs deferred commits. Keep an explicit
     // self-commit choice, but prevent architecture defaults from silently overriding the request.
