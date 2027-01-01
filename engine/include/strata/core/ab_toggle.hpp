@@ -6,7 +6,7 @@
 // compared window size by window size.  For measuring only: the window graphs of a switch that is read while a graph is
 // captured are kept twice.  After the NCX_AB switch of the Nemochonk engine (commit a23272e96).
 //
-// Switches that can be named: STRATA_IQ_SB (CPU rows), STRATA_KQ_SPLIT (graph).
+// Switches that can be named: STRATA_IQ_SB (CPU rows), STRATA_KQ_SPLIT (graph), STRATA_HC_FAST (graph, 0 against 6).
 #pragma once
 #include <algorithm>
 #include <atomic>
@@ -25,7 +25,7 @@ inline const std::string& ab_list() {
 inline bool ab_names(const char* name) { return ("," + ab_list() + ",").find("," + std::string(name) + ",") != std::string::npos; }
 inline bool ab_on() { static const bool on = !ab_list().empty(); return on; }
 /// a named switch is read while a window graph is captured: the verifier keeps one set of graphs a side
-inline bool ab_graphs() { static const bool on = ab_names("STRATA_KQ_SPLIT"); return on; }
+inline bool ab_graphs() { static const bool on = ab_names("STRATA_KQ_SPLIT") || ab_names("STRATA_HC_FAST"); return on; }
 inline std::atomic<int>& ab_side() { static std::atomic<int> v{0}; return v; }
 
 /// The rounds of one request.  add() after every decode window flips the side when its turn is over.
