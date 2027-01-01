@@ -137,6 +137,9 @@ void doorbell_publish_value(const float* x, const int32_t* ids, const float* wei
                             void* stream);
 void doorbell_publish_res(const float* x, const int32_t* ids, const int32_t* d_res, int n_expert, int64_t n, int64_t k,
                           float* x_out, int32_t* ids_out, uint32_t* d_seq, void* stream);
+/// The same publish with the ring stored as `ring` (not 0) instead of incremented over PCIe (STRATA_DOORBELL_STORE=1, CUDA).
+void doorbell_publish_res_ring(const float* x, const int32_t* ids, const int32_t* d_res, int n_expert, int64_t n, int64_t k,
+                               float* x_out, int32_t* ids_out, uint32_t* d_seq, uint32_t ring, void* stream);
 /// Opt-in `STRATA_DEVICE_PCIE_FILL=1`: skips copying `x` (`xm`) and `ids` over PCIe when `*skip == ring`
 /// (the device planner already wrote `plan` and `*dev_skip_host = 1`), still advancing `*d_seq` to `ring`.
 /// On fallback (`*skip != ring`), publishes `ids` and `x` before advancing `*d_seq` to `ring`.

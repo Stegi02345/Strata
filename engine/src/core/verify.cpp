@@ -529,7 +529,7 @@ struct Bump {
     }
 };
 
-// #649 (HIP, opt-in A/Bs for the gfx1030 verify timeouts; CUDA never reads them)
+// #649 (HIP, opt-in A/Bs for the gfx1030 verify timeouts; CUDA reads the second one only, see doorbell_store_cuda)
 //   STRATA_VERIFY_COHERENT=1  the handshake words and rows in explicitly coherent (fine-grained) host memory
 //   STRATA_DOORBELL_STORE=1   the GPU stores each step's ring instead of read-modify-writing it over PCIe
 bool env_on(const char* name) {
@@ -539,6 +539,14 @@ bool env_on(const char* name) {
 #if defined(STRATA_USE_HIP)
 const bool g_coherent = env_on("STRATA_VERIFY_COHERENT");
 const bool g_doorbell_store = env_on("STRATA_DOORBELL_STORE");
+#endif
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+// STRATA_DOORBELL_STORE=1 on CUDA (opt-in, STRATA_AB can name it): the doorbell of a layer stores its number, known at capture, instead
+// of reading the mapped counter back over PCIe to increment it.
+bool doorbell_store_cuda() {
+    static const bool env = env_on("STRATA_DOORBELL_STORE"), ab = strata::core::ab_names("STRATA_DOORBELL_STORE");
+    return ab ? strata::core::ab_side().load() != 0 : env;
+}
 #endif
 const bool g_trace = env_on("STRATA_VERIFY_TRACE");
 // STRATA_LAUNCH_PROBE (STRIX-TDR): process start, and the first windows' launch timing
@@ -5420,7 +5428,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 layer_res == hits_.d_res + l * g.n_expert)
                 plan_belled = doorbell_hits_plan(xm, (int64_t) n * N, m_x_ + tb * N, m_ids_ + tb * K, m_seq_, ids_ + tb * K, n * (int) K, (int) K,
                                                  layer_res, (int) g.n_expert, hits_.cache_base, slot_off_d_, (long long) hits_.blob,
-                                                 plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, cs);
+                                                 plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, cs,
+                                                 doorbell_store_cuda() ? ring : 0u);
 #endif
             if (plan_belled)
                 strata::dispatch::note("router layer: hit plan in the doorbell's launch");
@@ -5454,6 +5463,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             } else if (remote_opt_ || always_publish_)
                 doorbell_publish(xm, ids_ + tb * K, w_ + tb * K, (int64_t) n * N, (int64_t) n * K, m_x_ + tb * N,
                                  m_ids_ + tb * K, m_w_ + tb * K, m_seq_, cs);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+            else if (doorbell_store_cuda())
+                doorbell_publish_res_ring(xm, ids_ + tb * K, layer_res, (int) g.n_expert, (int64_t) n * N, (int64_t) n * K,
+                                          m_x_ + tb * N, m_ids_ + tb * K, m_seq_, ring, cs);
+#endif
             else {
                 doorbell_publish_res(xm, ids_ + tb * K, layer_res, (int) g.n_expert, (int64_t) n * N, (int64_t) n * K,
                                      m_x_ + tb * N, m_ids_ + tb * K, m_seq_, cs);

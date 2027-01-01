@@ -4523,7 +4523,8 @@ __global__ void __launch_bounds__(1024) doorbell_hits_plan_kernel(const float* _
                                                                   uint32_t* seq, const int32_t* __restrict__ ids, int n, int k,
                                                                   const int32_t* __restrict__ res, int n_expert,
                                                                   const uint8_t* cache_base, const unsigned long long* slot_off,
-                                                                  long long blob, int32_t* __restrict__ pl, long long capx, int fence_after) {
+                                                                  long long blob, int32_t* __restrict__ pl, long long capx, int fence_after,
+                                                                  uint32_t ring) {
     constexpr int NT = 128, NW = NT / 32;
     __shared__ int32_t s_ids[NT];
     __shared__ int32_t s_excl[NT];
@@ -4610,7 +4611,8 @@ __global__ void __launch_bounds__(1024) doorbell_hits_plan_kernel(const float* _
     if (any_miss || tid < n) __threadfence_system();
     __syncthreads();
     if (tid == 0) {
-        *(volatile uint32_t*) seq = *(volatile uint32_t*) seq + 1u;
+        if (ring != 0) *(volatile uint32_t*) seq = ring;   // the step's own number: no read of host memory
+        else *(volatile uint32_t*) seq = *(volatile uint32_t*) seq + 1u;
         if (fence_after) __threadfence_system();
     }
 }
@@ -5533,16 +5535,16 @@ void resident_hits_plan(const int32_t* ids, int n_entries, int k, const int32_t*
 }
 bool doorbell_hits_plan(const float* x, int64_t nx, float* x_out, int32_t* ids_out, uint32_t* d_seq, const int32_t* ids, int n_entries,
                         int k, const int32_t* res_layer, int n_expert, const uint8_t* cache_base, const unsigned long long* slot_off,
-                        long long blob, int32_t* plan, long long capx, void* stream) {
+                        long long blob, int32_t* plan, long long capx, void* stream, uint32_t ring) {
 #if defined(__HIPCC__)
-    (void) x; (void) nx; (void) x_out; (void) ids_out; (void) d_seq; (void) ids; (void) n_entries; (void) k; (void) res_layer; (void) n_expert;
+    (void) ring; (void) x; (void) nx; (void) x_out; (void) ids_out; (void) d_seq; (void) ids; (void) n_entries; (void) k; (void) res_layer; (void) n_expert;
     (void) cache_base; (void) slot_off; (void) blob; (void) plan; (void) capx; (void) stream;
     return false;
 #else
     if (n_entries <= 0 || n_entries > 128 || n_entries > capx || res_layer == nullptr) return false;
     static const int fence_after = [] { const char* e = std::getenv("STRATA_PEER_AUTONOMOUS"); return (e != nullptr && std::atoi(e) != 0) ? 1 : 0; }();
     doorbell_hits_plan_kernel<<<1, 1024, 0, (cudaStream_t) stream>>>(x, (int) nx, x_out, ids_out, d_seq, ids, n_entries, k, res_layer, n_expert,
-                                                                     cache_base, slot_off, blob, plan, capx, fence_after);
+                                                                     cache_base, slot_off, blob, plan, capx, fence_after, ring);
     check("doorbell_hits_plan");
     return true;
 #endif
