@@ -14,6 +14,7 @@
 //   STRATA_HC_FAST   1..8 tokens.   3: as WIDE = 1 (the engine's own kernels where no cluster fits).  Cards with 100 units and more (3 on others): 4: as 3, built
 //                                   for up to 128 registers a thread; 5: as 4, the tokens in two groups side by side, on twice as many blocks.
 //                                   6: cards without clusters (sm_80 .. sm_89): hc_read_two.cuh, two launches, `up` finishes the low-rank values itself.
+//                                   7: as 6, with less waiting (hc_read_ahead.cuh).
 //                                   1 and 2 are gone (they hung in the engine's self-check) and mean "off".
 //   STRATA_HC_ROWS   16 or 32 matrix rows a `down` block, for WIDE = 2 (0: 32 on cards with 100 units and more).   STRATA_HC_NZ  1, 2 or 4 groups of tokens side by side
 //   (0: 2 on cards with 140 units and more).   STRATA_HC_TRIGGER  late (default), early, never: see Trigger in hc_read.cuh.   STRATA_HC_CARVE=1  asks for
@@ -640,6 +641,7 @@ __global__ void __launch_bounds__(BIG ? 512 : 1024, 1) hc_up_kernel(const HcArgs
 
 #include "hc_read_big.cuh"
 #include "hc_read_two.cuh"
+#include "hc_read_ahead.cuh"
 
 // ============================================================ launches
 void scratch_layout(HcArgs& h, float* scratch) {   // 2164 floats a token of the 8192 the caller gives; everything a multiple of 16 bytes
@@ -718,11 +720,11 @@ bool hc_read_q8(const FusedGrArgs* a, int n_tok, float* scratch, void* stream, b
     using namespace hcr;
     g_last = 0;
     static const int env_fast = env_int("STRATA_HC_FAST", 0), env_wide = env_int("STRATA_HC_WIDE", 0), env_rows = env_int("STRATA_HC_ROWS", 0), env_nz = env_int("STRATA_HC_NZ", 0);
-    static const bool ab = strata::core::ab_names("STRATA_HC_FAST");   // measuring only: 0 against 6
-    const int fast = ab ? 6 * strata::core::ab_side().load() : g_fast >= 0 ? g_fast : env_fast, wide = g_wide >= 0 ? g_wide : env_wide;
+    static const bool ab = strata::core::ab_names("STRATA_HC_FAST");   // measuring only: 0 against 6, or 6 against 7 where the switch is 7
+    const int fast = ab ? (env_fast == 7 ? 6 + strata::core::ab_side().load() : 6 * strata::core::ab_side().load()) : g_fast >= 0 ? g_fast : env_fast, wide = g_wide >= 0 ? g_wide : env_wide;
     const int mode = n_tok < 1 || n_tok > 32 ? 0 : n_tok <= 8 ? fast : wide;
     if (mode < 1 || (n_tok <= 8 && mode < 3) || a == nullptr || a[0].q8_down == nullptr || a[0].q8_up == nullptr) return false;
-    const bool two = n_tok <= 8 && mode == 6;
+    const bool two = n_tok <= 8 && (mode == 6 || mode == 7);
     const Card card = card_of_current_device();
     if (two ? !card_has_cp_async() : card.state != 2) return false;
     HcArgs h;
@@ -749,9 +751,9 @@ bool hc_read_q8(const FusedGrArgs* a, int n_tok, float* scratch, void* stream, b
     if (two) {
         h.rows = kTwoWarps * kTwoRows;
         h.nrg = LR / h.rows;
-        if (!launch_two(h, s)) return false;
+        if (!(mode == 7 ? launch_ahead(h, s) : launch_two(h, s))) return false;
         *q8 = images;
-        g_last = 6;
+        g_last = mode;
         return true;
     }
     if (n_tok <= 8) {
