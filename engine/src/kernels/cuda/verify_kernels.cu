@@ -2401,6 +2401,35 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
         return;
     }
 #endif
+#ifdef STRATA_Q4_LITE
+    static const bool kburst_narrow = [] {
+        const char* flag = std::getenv("STRATA_GDN_AB_KBURST");
+        return flag != nullptr && std::atoi(flag) != 0;
+    }();
+    const bool aligned16 = ((reinterpret_cast<uintptr_t>(x) & 15u) == 0) &&
+                           ((reinterpret_cast<uintptr_t>(w_alpha) & 15u) == 0) &&
+                           ((reinterpret_cast<uintptr_t>(w_beta) & 15u) == 0);
+    if ((n_tok > 8 || (kburst_narrow && n_tok >= 4 && aligned16)) && (n_embd & 255) == 0) {
+        if (kburst_narrow && n_tok >= 4 && n_tok <= 8) {
+            static std::atomic<uint64_t> g_gdn_kburst_hits{0};
+            static const bool reg = [] {
+                std::atexit([] {
+                    const uint64_t h = g_gdn_kburst_hits.load(std::memory_order_relaxed);
+                    if (h > 0) std::fprintf(stderr, "strata q4-dispatch: gdn_ab_kburst=%llu\n", (unsigned long long) h);
+                });
+                return true;
+            }();
+            (void) reg;
+            g_gdn_kburst_hits.fetch_add(1, std::memory_order_relaxed);
+        }
+        const dim3 grid((unsigned) ((2 * h_v + 7) / 8), (unsigned) ((n_tok + 3) / 4));
+        gdn_ab_wide_kburst_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(
+            x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok);
+        check("gdn_ab_wide_kburst");
+        return;
+    }
+    if (n_tok > 8) {
+#else
     if (n_tok > 8) {
         if ((n_embd & 255) == 0) {
             const dim3 grid((unsigned) ((2 * h_v + 7) / 8), (unsigned) ((n_tok + 3) / 4));
@@ -2409,6 +2438,7 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
             check("gdn_ab_wide_kburst");
             return;
         }
+#endif
         const dim3 grid((unsigned) ((2 * h_v + 1) / 2), (unsigned) ((n_tok + 7) / 8));
         gdn_ab_tiled8_kernel<<<grid, 64, 0, (cudaStream_t) stream>>>(
             x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, gdn_ab_fast());
@@ -2508,10 +2538,20 @@ void gdn_step_norm_groups_q8(const GdnGroups& groups, const float* h, int conv_c
     check("gdn_step_norm_groups_q8");
 }
 
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+namespace { thread_local cudaEvent_t t_norm_event = nullptr; }
+void gdn_norm_waits_for(cudaEvent_t event) { t_norm_event = event; }
+#endif
+
 void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
                          const int32_t* n_keep, void* stream, int t_out_begin, void* xq_out) {
     GdnQ81* const xq = static_cast<GdnQ81*>(xq_out);   // S26: non-null = also the outputs' q8_1 (STRATA_QFUSE)
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    cudaEvent_t late_z = t_norm_event;
+    t_norm_event = nullptr;
+    auto z_now = [&] { if (late_z != nullptr) { (void) cudaStreamWaitEvent((cudaStream_t) stream, late_z, 0); late_z = nullptr; } };
+#endif
     // n_tok: up to kVerifyLongT (a long window's second token group replays the state from its first token); the
     // default kernels loop over the tokens, the STRATA_GDN_SPLIT ones hold kVerifyMaxT per thread
     static const int split_min_t = [] {
@@ -2640,6 +2680,9 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
         const int pipe_min_t = (w64_pipe_mode >= 9 && w64_pipe_mode <= 12) ? 1 : ((w64_pipe_mode == 8 || w64_pipe_mode == 14) ? 2 : 16);
         const bool pipe_align = (((uintptr_t) h & 15u) == 0) && ((conv_channels & 3) == 0);
         if (w64_pipe_mode > 0 && pipe_align && n_tok >= pipe_min_t && n_tok <= kVerifyMaxT) {
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+            z_now();
+#endif
             cudaStream_t st = (cudaStream_t) stream;
             const bool want_out = (t_out_begin < n_tok);
             const bool ro_state = (n_keep == nullptr);
@@ -2741,12 +2784,18 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
                            state, h, conv_channels, gate, beta, y, h_k, h_v, n_tok, n_keep, t_out_begin);
             }
             const dim3 ng((unsigned) h_v, (unsigned) (n_tok - t_out_begin));
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+            z_now();
+#endif
             if (xq) launch_pdl(gdn_out_norm_pdl_kernel<true>, ng, dim3(S, RG), 0, st, z, gamma, eps, y, h_v, n_tok, n_keep, t_out_begin, xq);
             else launch_pdl(gdn_out_norm_pdl_kernel<false>, ng, dim3(S, RG), 0, st, z, gamma, eps, y, h_v, n_tok, n_keep, t_out_begin, nullptr);
             check("gdn_step_norm_multi (bv8)");
             return;
         }
     }
+#endif
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+    z_now();
 #endif
     // S26: the split runs where it is faster (n_tok >= split_min_t; STRATA_GDN_SPLIT=16 keeps T<=15 on single-kernel
     // fused path for fresh decode while saturating all 82 SMs with 128 blocks at T=16..64!)
@@ -2807,6 +2856,21 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
     }
     check("gdn_step_norm_multi");
 }
+
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL) && STRATA_VERIFY_MAX_T >= 8
+// chats_kernels.hpp: the output norm of rows [0, n_tok), as a kernel of its own behind gdn_step_groups_split8
+void gdn_out_norm_rows(const float* z, const float* gamma, float eps, float* y, int h_v, int n_tok, void* xq_out, void* stream) {
+    cudaStream_t st = (cudaStream_t) stream;
+    if (t_norm_event != nullptr) (void) cudaStreamWaitEvent(st, t_norm_event, 0);
+    t_norm_event = nullptr;
+    GdnQ81* const xq = static_cast<GdnQ81*>(xq_out);
+    const int32_t* const all = nullptr;
+    const dim3 ng((unsigned) h_v, (unsigned) n_tok);
+    if (xq) launch_pdl(gdn_out_norm_pdl_kernel<true>, ng, dim3(S, RG), 0, st, z, gamma, eps, y, h_v, n_tok, all, 0, xq);
+    else launch_pdl(gdn_out_norm_pdl_kernel<false>, ng, dim3(S, RG), 0, st, z, gamma, eps, y, h_v, n_tok, all, 0, xq);
+    check("gdn_out_norm_rows");
+}
+#endif
 
 namespace {
 // the GPU's clock in ns (the same sources as gpu_stamp_kernel)
@@ -4451,6 +4515,107 @@ __global__ void __launch_bounds__(NT) resident_hits_plan_kernel(const int32_t* _
     }
 }
 
+#if !defined(__HIPCC__)
+// resident_hits_plan_kernel and elementwise.cu's doorbell_publish_res_kernel in one launch: threads 0..127 group the resident
+// entries (the same plan, entry for entry) while the others copy the activation rows to the host, and the ring comes last, so the
+// residency table is read before the host can answer.
+__global__ void __launch_bounds__(1024) doorbell_hits_plan_kernel(const float* __restrict__ x, int nx, float* x_out, int32_t* ids_out,
+                                                                  uint32_t* seq, const int32_t* __restrict__ ids, int n, int k,
+                                                                  const int32_t* __restrict__ res, int n_expert,
+                                                                  const uint8_t* cache_base, const unsigned long long* slot_off,
+                                                                  long long blob, int32_t* __restrict__ pl, long long capx, int fence_after) {
+    constexpr int NT = 128, NW = NT / 32;
+    __shared__ int32_t s_ids[NT];
+    __shared__ int32_t s_excl[NT];
+    __shared__ int32_t s_wsum[NW];
+    const int tid = threadIdx.x;
+    int32_t eid = -1, slot = -1;
+    int miss = 0;
+    if (tid < NT) {
+        if (tid < n) {
+            eid = ids[tid];
+            ids_out[tid] = eid;
+            slot = (eid >= 0 && eid < n_expert) ? res[eid] : -1;
+            miss = slot < 0;
+        }
+        s_ids[tid] = slot >= 0 ? eid : -1;
+    }
+    const int any_miss = __syncthreads_or(miss);
+    const bool hit = slot >= 0;
+    int first_j = tid, rank_in_group = 0;
+    bool is_first = false;
+    if (tid < NT) {
+        int count_same = 0;
+        if (hit) {
+            for (int j = 0; j < n; ++j) {
+                if (s_ids[j] == eid) {
+                    if (j < first_j) first_j = j;
+                    if (j < tid) ++rank_in_group;
+                    ++count_same;
+                }
+            }
+        }
+        is_first = hit && first_j == tid;
+        const int my_pack = ((is_first ? count_same : 0) << 16) | (is_first ? 1 : 0);
+        const int lane = tid & 31;
+        int pref = my_pack;
+#pragma unroll
+        for (int d = 1; d < 32; d <<= 1) {
+            const int up = __shfl_up_sync(0xffffffffu, pref, d);
+            if (lane >= d) pref += up;
+        }
+        s_excl[tid] = pref - my_pack;
+        if (lane == 31) s_wsum[tid >> 5] = pref;
+    } else if (any_miss) {
+        for (int i = tid - NT; i < nx; i += 1024 - NT) x_out[i] = x[i];
+    }
+    __syncthreads();
+    if (tid < NT) {
+        int32_t* counts = pl;
+        int32_t* start = pl + 4;
+        int32_t* dst = start + capx + 1;
+        int32_t* tok = dst + capx;
+        const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+        unsigned long long* ptr = (unsigned long long*) (pl + ptr_off);
+        int32_t* start2 = pl + ptr_off + 4 * capx;
+        if (is_first) {
+            int tot = s_excl[tid];
+#pragma unroll
+            for (int w = 0; w < NW; ++w)
+                if (w < (tid >> 5)) tot += s_wsum[w];
+            const int grp_idx = tot & 0xffff;
+            ptr[grp_idx] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+            start[grp_idx] = tot >> 16;
+        }
+        if (hit) {
+            int fj_tot = s_excl[first_j];
+#pragma unroll
+            for (int w = 0; w < NW; ++w)
+                if (w < (first_j >> 5)) fj_tot += s_wsum[w];
+            const int out_idx = (fj_tot >> 16) + rank_in_group;
+            dst[out_idx] = tid;
+            tok[out_idx] = tid / k;
+        }
+        if (tid == 0) {
+            int tot = 0;
+#pragma unroll
+            for (int w = 0; w < NW; ++w) tot += s_wsum[w];
+            start[tot & 0xffff] = tot >> 16;
+            start2[0] = tot >> 16;
+            counts[0] = tot & 0xffff;
+            counts[1] = tot >> 16;
+            counts[2] = 0;
+        }
+    }
+    if (any_miss || tid < n) __threadfence_system();
+    __syncthreads();
+    if (tid == 0) {
+        *(volatile uint32_t*) seq = *(volatile uint32_t*) seq + 1u;
+        if (fence_after) __threadfence_system();
+    }
+}
+#endif
+
 template <int NT>
 __global__ void __launch_bounds__(NT) route_tail_renorm_kernel(const int32_t* __restrict__ ids, float* __restrict__ w,
                                                                const int32_t* __restrict__ res, int n_tok, int k,
@@ -5366,6 +5531,22 @@ void resident_hits_plan(const int32_t* ids, int n_entries, int k, const int32_t*
     }
     check("resident_hits_plan");
 }
+bool doorbell_hits_plan(const float* x, int64_t nx, float* x_out, int32_t* ids_out, uint32_t* d_seq, const int32_t* ids, int n_entries,
+                        int k, const int32_t* res_layer, int n_expert, const uint8_t* cache_base, const unsigned long long* slot_off,
+                        long long blob, int32_t* plan, long long capx, void* stream) {
+#if defined(__HIPCC__)
+    (void) x; (void) nx; (void) x_out; (void) ids_out; (void) d_seq; (void) ids; (void) n_entries; (void) k; (void) res_layer; (void) n_expert;
+    (void) cache_base; (void) slot_off; (void) blob; (void) plan; (void) capx; (void) stream;
+    return false;
+#else
+    if (n_entries <= 0 || n_entries > 128 || n_entries > capx || res_layer == nullptr) return false;
+    static const int fence_after = [] { const char* e = std::getenv("STRATA_PEER_AUTONOMOUS"); return (e != nullptr && std::atoi(e) != 0) ? 1 : 0; }();
+    doorbell_hits_plan_kernel<<<1, 1024, 0, (cudaStream_t) stream>>>(x, (int) nx, x_out, ids_out, d_seq, ids, n_entries, k, res_layer, n_expert,
+                                                                     cache_base, slot_off, blob, plan, capx, fence_after);
+    check("doorbell_hits_plan");
+    return true;
+#endif
+}
 void resident_plan_pcie(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                         const uint8_t* cache_base, const unsigned long long* slot_off, long long blob,
                         const unsigned long long* host_alias_layer, int max_m, int32_t* plan, long long capx,
@@ -5487,6 +5668,49 @@ void l2_prefetch_ranges(const L2PrefetchSet& set, void* stream) {
     l2_prefetch_kernel<<<blocks, 128, 0, (cudaStream_t) stream>>>(s, total);
     check("l2_prefetch_ranges");
 }
+
+#if defined(STRATA_Q4_LITE) && defined(STRATA_Q4_SM120_FILL)
+namespace {
+__global__ void l2_loader_kernel(const unsigned long long* list, const int32_t* start, int phases, const int* counter_) {
+#if !defined(__HIPCC__)
+    const volatile int* counter = counter_;
+    __shared__ int go;
+    const int me = (int) blockIdx.x + (int) gridDim.x * threadIdx.x, all = (int) (gridDim.x * blockDim.x);
+    const int base = threadIdx.x == 0 ? *counter : 0;
+    for (int p = 0; p < phases; ++p) {
+        if (threadIdx.x == 0) {
+            const long long t0 = clock64();
+            go = 1;
+            while (*counter - base < p) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
+                __nanosleep(250);
+#endif
+                if (clock64() - t0 > 12000000ll) { go = 0; break; }   // about 4 ms
+            }
+        }
+        __syncthreads();
+        if (go == 0) return;
+        for (int c = start[p] + me; c < start[p + 1]; c += all) {
+            const unsigned long long a = list[c] & 0xffffffffffffull;
+            const unsigned len = (unsigned) (list[c] >> 48) << 4;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+            asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(a), "r"(len) : "memory");
+#else
+            for (unsigned o = 0; o < len; o += 128) asm volatile("prefetch.global.L2 [%0];" ::"l"(a + o));
+#endif
+        }
+        __syncthreads();
+    }
+#else
+    (void) list; (void) start; (void) phases; (void) counter_;
+#endif
+}
+}  // namespace
+void l2_loader(const unsigned long long* list, const int32_t* start, int phases, const int* counter, int blocks, void* stream) {
+    l2_loader_kernel<<<(unsigned) std::max(1, blocks), 128, 0, (cudaStream_t) stream>>>(list, start, phases, counter);
+    check("l2_loader");
+}
+#endif
 
 void wait_flag_ge_stamped(const uint32_t* flag, uint32_t value, unsigned long long* t_in, unsigned long long* t_out,
                           void* stream) {

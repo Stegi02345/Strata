@@ -276,8 +276,11 @@ bool launch_route_front_sm86(const float* streams, const float* read_param, cons
                              float* router, __nv_bfloat16* latent, int32_t* ids, float* wts, int* h_ids, void* h_lat, void* flag, uint32_t seq, cudaStream_t st, const int8_t* down_q) {
     static const bool keep = std::getenv("NCX_CACHE_BIAS_KEEP") && std::atoi(std::getenv("NCX_CACHE_BIAS_KEEP")) > 0;
     if (H != 3072 || L != 768 || E != 512 || K != 10 || keep || !gin86::is_ampere()) return false;
-    static int* count = nullptr;
-    static bool failed = false;
+    static int* counts[16] = {};  // per device
+    static bool fails[16] = {};
+    const int dev = iqtrunk::cur_dev();
+    int*& count = counts[dev];
+    bool& failed = fails[dev];
     if (!count) {
         if (failed) return false;
         if (cudaMalloc(&count, sizeof(int)) != cudaSuccess || cudaMemset(count, 0, sizeof(int)) != cudaSuccess) { (void)cudaGetLastError(); count = nullptr; failed = true; return false; }

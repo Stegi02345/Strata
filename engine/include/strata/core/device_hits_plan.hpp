@@ -22,6 +22,13 @@
 
 namespace strata::core {
 
+/// STRATA_DEVICE_HITS_ASYNC=1 (opt-in, with STRATA_VERIFY_DEVICE_HITS=1): the on-device hit plan also beside --adapt-async 1 (its swaps
+/// upload the residency table between windows, before the next launch), made in the doorbell's launch instead of one of its own, and the
+/// pool no longer zeroes the hit rows the window reads from the GPU's own buffer.
+inline bool device_hits_async_on() {
+    static const bool on = [] { const char* v = std::getenv("STRATA_DEVICE_HITS_ASYNC"); return v != nullptr && v[0] == '1'; }();
+    return on;
+}
 inline bool device_hits_env_on(const char* env) {
     return env != nullptr && std::atoi(env) != 0;
 }

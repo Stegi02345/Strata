@@ -185,17 +185,18 @@ __global__ void __launch_bounds__(TR) k_decode(const uint8_t* __restrict__ col, 
     }
 }
 
-static float* g_part[2] = {};      // lane sums of k_w2, one buffer per activation slot
-static uint32_t* g_cnt[2] = {};    // finished blocks per tile
+static float* g_part[16][2] = {};      // lane sums of k_w2, one buffer per device and activation slot
+static uint32_t* g_cnt[16][2] = {};    // finished blocks per tile
 
 // raw (device) -> dst (same size, no overlap); false = keep the raw rows
 static bool to_columns(int code, const uint8_t* raw, uint8_t* dst, int N, int K, cudaStream_t st) {
     if (code != DC_Q8_0 || N != H || K != KD || !gemv86::usable(DC_IQ3_S)) return false;
+    const int dev = iqtrunk::cur_dev();
     for (int i = 0; i < 2; ++i) {
-        if (g_part[i]) continue;
-        if (cudaMalloc(&g_part[i], (size_t)H * 32 * 4 + NT * 4) != cudaSuccess) { g_part[i] = nullptr; (void)cudaGetLastError(); return false; }
-        g_cnt[i] = reinterpret_cast<uint32_t*>(g_part[i] + (size_t)H * 32);
-        cudaMemset(g_cnt[i], 0, NT * 4);
+        if (g_part[dev][i]) continue;
+        if (cudaMalloc(&g_part[dev][i], (size_t)H * 32 * 4 + NT * 4) != cudaSuccess) { g_part[dev][i] = nullptr; (void)cudaGetLastError(); return false; }
+        g_cnt[dev][i] = reinterpret_cast<uint32_t*>(g_part[dev][i] + (size_t)H * 32);
+        cudaMemset(g_cnt[dev][i], 0, NT * 4);
     }
     k_relayout<<<dim3(NB, NT), TR, 0, st>>>(raw, dst);
     return true;
@@ -203,8 +204,9 @@ static bool to_columns(int code, const uint8_t* raw, uint8_t* dst, int N, int K,
 
 // y = W2 xq, xq from the slot
 static void launch_w2(const uint8_t* col, __nv_bfloat16* y, const iqtrunk::TrunkSlot& s, cudaStream_t st) {
-    const int i = &s == &iqtrunk::g_slot[1];
-    ncpdl::launch(k_w2<2>, dim3(8, NT), dim3(TR), 0, st, col, s.xq, s.xd, g_part[i], g_cnt[i], y);
+    const int dev = iqtrunk::cur_dev();
+    const int i = &s == &iqtrunk::g_slot[dev][1];
+    ncpdl::launch(k_w2<2>, dim3(8, NT), dim3(TR), 0, st, col, s.xq, s.xd, g_part[dev][i], g_cnt[dev][i], y);
 }
 
 // y = W2 relu2(W1 x)

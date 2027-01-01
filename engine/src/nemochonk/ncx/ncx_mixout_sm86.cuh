@@ -149,13 +149,16 @@ __global__ void __launch_bounds__(256, 4) k_dsa_wo(const uint8_t* __restrict__ r
 
 // finished blocks, one counter per activation slot
 static uint32_t* counter(cudaStream_t st) {
-    static uint32_t* c = nullptr;
-    static bool bad = false;
+    static uint32_t* cs[16] = {};
+    static bool bads[16] = {};
+    const int dev = iqtrunk::cur_dev();
+    uint32_t*& c = cs[dev];
+    bool& bad = bads[dev];
     if (!c && !bad) {
         bad = cudaMalloc(&c, 8) != cudaSuccess || cudaMemset(c, 0, 8) != cudaSuccess;
         if (bad) { (void)cudaGetLastError(); c = nullptr; }
     }
-    return c ? c + (&iqtrunk::slot_for(st) == &iqtrunk::g_slot[1]) : nullptr;
+    return c ? c + (&iqtrunk::slot_for(st) == &iqtrunk::g_slot[dev][1]) : nullptr;
 }
 }  // namespace mo86
 
