@@ -12908,6 +12908,10 @@ int main(int argc, char** argv) {
 #if defined(STRATA_Q4_LITE)
                 const int64_t n_rows = (int64_t) (size / 4);
                 int64_t est_bytes = n_rows * (int64_t) native_head.row_bytes();
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+                if (strata::core::Dflash2Drafter::head_map() && native_head.type() == 14 && !strata::kernels::native_q6_k_packed_enabled() &&
+                    strata::kernels::native_mmvq_rows_supported(14, 7)) est_bytes = 0;   // STRATA_DF2_HEAD_MAP: the rows are read in the output head
+#endif
                 bool hq4_active = false;
 #if defined(STRATA_Q4_OPT)
                 const char* hq4 = std::getenv("STRATA_DF2_HEAD_Q4");

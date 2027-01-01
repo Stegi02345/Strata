@@ -3605,6 +3605,63 @@ __global__ void native_mmvq_il_kernel(const typename I::F::Block* __restrict__ w
     }
 }
 
+// native_mmvq_il_kernel over the rows `map` names: y[c * n_out + i] is the dot of row map[i] (STRATA_DF2_HEAD_MAP: the draft
+// vocabulary read in the resident output head instead of a second copy of its rows).  Each row's value is its own sum in
+// the kernel above's order, so the bits are those of the same kernel over the gathered rows.
+template <typename I, int NC, int R>
+__launch_bounds__(4 * WARP)
+__global__ void native_mmvq_rows_kernel(const typename I::F::Block* __restrict__ w, const int32_t* __restrict__ map,
+                                        const int* __restrict__ xq, const float* __restrict__ xd, float* __restrict__ y,
+                                        int n_in, int n_out) {
+    using F = typename I::F;
+    constexpr int SUB = WARP / F::T;
+    const int lane = int(threadIdx.x) & (WARP - 1);
+    const auto x = q8_1_cols<NC, I::PM>(xq, xd, n_in / Q8K);
+    const int bpr = n_in / F::DIV;
+    const int kqs = F::kqs(lane);
+    const int nm = (bpr + SUB - 1) / SUB;
+    for (int grp = int(blockIdx.x) * 4 + (int(threadIdx.x) >> 5); grp * R < n_out; grp += int(gridDim.x) * 4) {
+        const int row0 = grp * R;
+        const typename F::Block* wr[R];
+#pragma unroll
+        for (int i = 0; i < R; ++i) wr[i] = w + std::size_t(map[min(row0 + i, n_out - 1)]) * bpr;
+        float acc[4][R][NC];
+#pragma unroll
+        for (int v = 0; v < 4; ++v)
+#pragma unroll
+            for (int i = 0; i < R; ++i)
+#pragma unroll
+                for (int c = 0; c < NC; ++c) acc[v][i][c] = 0.0f;
+        for (int m0 = 0; m0 < nm; m0 += 4) {
+#pragma unroll
+            for (int v = 0; v < 4; ++v) {
+                const int kbx = SUB * (m0 + v) + lane / F::T;
+                if (kbx < bpr) {
+#pragma unroll
+                    for (int i = 0; i < R; ++i) {
+                        const typename F::W wv = F::load(wr[i] + kbx, kqs);
+                        float o[NC];
+                        I::template apply<NC>(wv, x, kbx * F::KBY, kqs, o);
+#pragma unroll
+                        for (int c = 0; c < NC; ++c) acc[v][i][c] += o[c];
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < R; ++i)
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                float s = acc[0][i][c];
+                s += acc[1][i][c];
+                s += acc[2][i][c];
+                s += acc[3][i][c];
+                s = warp_sum(s);
+                if (lane == 0 && row0 + i < n_out) y[std::size_t(c) * n_out + row0 + i] = s;
+            }
+    }
+}
+
 int g_il_pf = -1;   // native_mmvq_il_pf (tests, benchmarks): the variant for every launch; -1: STRATA_MMVQ_IL_PF
 int il_pf_env() {
     static const int env = [] { const char* v = std::getenv("STRATA_MMVQ_IL_PF"); return v ? std::atoi(v) : -1; }();
@@ -7486,7 +7543,53 @@ void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, cons
     launch_check();
 }
 
+bool native_mmvq_rows_supported(int ggml_type, int ncols) {
+#if defined(__HIPCC__)
+    (void) ggml_type; (void) ncols;
+    return false;
+#else
+    return ggml_type == 14 && ncols >= 1 && ncols <= 8 && g_multi_exact && il_arch_ok();
+#endif
+}
+void native_mmvq_rows(int ggml_type, const void* weights, const int32_t* map, const void* x_q8_1, const void* x_il, float* y,
+                      int n_in, int n_out, int ncols, void* stream) {
+#if defined(__HIPCC__)
+    (void) ggml_type; (void) weights; (void) map; (void) x_q8_1; (void) x_il; (void) y; (void) n_in; (void) n_out; (void) ncols; (void) stream;
+    throw std::invalid_argument("native_mmvq_rows is CUDA only");
+#else
+    if (!native_mmvq_rows_supported(ggml_type, ncols)) throw std::invalid_argument("native_mmvq_rows: Q6_K, 1 to 8 columns");
+    validate_shape(n_in, ncols, QK);
+    validate_pointer(weights);
+    validate_pointer(map);
+    if (ncols == 1) x_il = x_q8_1;
+    validate_pointer(x_il);
+    validate_pointer(y);
+    validate_stream(stream);
+    const auto s = static_cast<cudaStream_t>(stream);
+    const auto* w = static_cast<const typename IlQ6K::F::Block*>(weights);
+    const unsigned blocks = unsigned(((n_out + 1) / 2 + 3) / 4);   // two rows a warp, as kIlRows58_86 has the head
+    if (ncols == 1) {
+        native_mmvq_rows_kernel<IlQ6K, 1, 2><<<blocks, 4 * WARP, 0, s>>>(w, map, static_cast<const int*>(x_il), nullptr, y, n_in, n_out);
+    } else {
+        const Q81IlParts parts = q8_1_il_parts(x_il, n_in, ncols);
+        const int* xq = IlQ6K::PM ? parts.pm : parts.bm;
+        const float* xd = parts.d;
+        switch (ncols) {
+#define STRATA_ROWS_CASE(N) case N: native_mmvq_rows_kernel<IlQ6K, N, 2><<<blocks, 4 * WARP, 0, s>>>(w, map, xq, xd, y, n_in, n_out); break;
+            STRATA_ROWS_CASE(2) STRATA_ROWS_CASE(3) STRATA_ROWS_CASE(4) STRATA_ROWS_CASE(5)
+            STRATA_ROWS_CASE(6) STRATA_ROWS_CASE(7) STRATA_ROWS_CASE(8)
+#undef STRATA_ROWS_CASE
+        }
+    }
+    launch_check();
+#endif
+}
+
 #else  // STRATA_HIP_GFX906: no interleaved path
+bool native_mmvq_rows_supported(int, int) { return false; }
+void native_mmvq_rows(int, const void*, const int32_t*, const void*, const void*, float*, int, int, int, void*) {
+    throw std::invalid_argument("native_mmvq_rows is CUDA only");
+}
 std::size_t native_q8_1_il_bytes(int n_in, int ncols) { return native_q8_1_bytes(n_in, ncols) * 2; }
 void native_quantize_q8_1_il(const float*, void*, void*, int, int, void*) {
     throw std::invalid_argument("native_quantize_q8_1_il is CUDA only");

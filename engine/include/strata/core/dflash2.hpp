@@ -63,6 +63,10 @@ public:
     bool bind(const WeightTable& wt, const NativeHead* head, const std::string& vocab_file, std::string& err, int head_device = -1);
     /// STRATA_DF2_HEAD=native (CUDA / HIP): bind() ignores the vocabulary file and runs the draft head on the target's whole head (no pruned copy).
     static bool head_native() { const char* e = std::getenv("STRATA_DF2_HEAD"); return e != nullptr && e[0] == 'n'; }
+    /// STRATA_DF2_HEAD_MAP=1 (opt-in, CUDA, Q6_K head on the drafter's card): the draft vocabulary's rows are read in the resident output head
+    /// through a row map, no second copy of them (62,102 rows of Qwen4's head: 99.5 MiB).  The logits are bitwise those of the copied rows.
+    static bool head_map() { const char* e = std::getenv("STRATA_DF2_HEAD_MAP"); return e != nullptr && e[0] == '1' && !head_native(); }
+    bool head_mapped() const { return head_mapped_; }
     /// DF-05: before bind, the MTP drafter's gathered draft-head rows and vocabulary (device pointers it keeps owning) when they are the same bytes this
     /// drafter would gather; bind then uses them instead of a second copy (about 213 MiB on Flash-Next) and checks the vocabulary against the file.
     struct SharedHead { const uint8_t* rows = nullptr; const int32_t* vocab_dev = nullptr; const std::vector<int32_t>* vocab_host = nullptr; int64_t n = 0; int type = -1; };
@@ -394,6 +398,8 @@ private:
     uint8_t* dhead_ = nullptr;      ///< the draft vocabulary's head rows (owned), or null with head_w_ the whole head
     SharedHead shared_;             ///< offered by the MTP drafter (DF-05)
     bool dhead_shared_ = false;     ///< dhead_ / dvocab_ are the MTP drafter's, not freed here
+    bool head_mapped_ = false;      ///< STRATA_DF2_HEAD_MAP: head_w_ is the whole head, its rows dvocab_ are the draft vocabulary's
+    void head_mv(const void* xq, float* y, int ncols, cudaStream_t cs);   ///< the head over plain q8_1 rows, mapped or not
 #if defined(STRATA_Q4_LITE)
     int64_t dhead_planar_q4_rows_ = 0;   ///< >0 when dhead_ is packed in df2_gemm planar Q4_0 layout (padded to 16 rows, #10819)
 #endif
