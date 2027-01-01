@@ -14165,6 +14165,8 @@ int main(int argc, char** argv) {
 #else  // not STRATA_RTX30_CUDA: the base text
         int64_t late_mib = strata::core::wddm_late_alloc_mib(wddm_discrete, strata::qwen_defaults_026(), strata::core::kLateAllocMib);
 #endif  // STRATA_RTX30_CUDA
+        // STRATA_CACHE_LATE_MIB=N: what is priced for it, where a start's "after the expert cache was written" line shows less is taken
+        if (const char* lm = std::getenv("STRATA_CACHE_LATE_MIB"); lm != nullptr && lm[0] != 0 && !uma_clamped) late_mib = std::clamp(std::atoi(lm), 0, 2048);
         // #8724: on an integrated GPU what is allocated after the cache comes out of system RAM too (uma_cache.hpp kUmaLateAllocMib)
         if (uma_clamped) late_mib = std::max<int64_t>(late_mib, strata::core::uma_late_alloc_mib());
 #if defined(STRATA_USE_HIP) && !defined(_WIN32)
@@ -15017,7 +15019,11 @@ int main(int argc, char** argv) {
 #endif
             // short by (want - free); a figure of 0 only says "at least": the first two such reads give back 1 GiB
             // each (under WDDM the free figure read before the allocation runs ~0.7 GiB high), later ones a quarter
-            int64_t give = want - (int64_t) free_b + (64ll << 20);
+            static const int64_t shrink_margin_mib = [] {   // STRATA_CACHE_SHRINK_MARGIN_MIB: what a shrink gives back beyond the shortfall
+                const char* e = std::getenv("STRATA_CACHE_SHRINK_MARGIN_MIB");
+                return e != nullptr && e[0] != 0 ? (int64_t) std::clamp(std::atoi(e), 0, 1024) : (int64_t) 64;
+            }();
+            int64_t give = want - (int64_t) free_b + (shrink_margin_mib << 20);
             if (free_b < ((size_t) 16 << 20))
                 give = std::max<int64_t>(give, ++zero_reads <= 2 ? 1ll << 30 : xcache.bytes() / 4);
             int64_t keep_bytes = xcache.bytes() - give;
