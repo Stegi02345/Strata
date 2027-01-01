@@ -636,6 +636,9 @@ public:
     /// arena directly, 2 = a copy kernel stages it inside the graph (no API calls on the pool's thread; best when
     /// the CPU is RAM-bound, Q2_0).  Set before the first `run`.
     void set_pcie_mode(int mode) { sink_.pcie_mode = mode; }
+    /// STRATA_PCIE_MERGE=1 (opt-in): the PCIe share is fetched first and runs in the VRAM hits' grouped launch.  Asked
+    /// by the graph build and by every plan: it reads only what is fixed before the first capture.
+    bool pcie_merge_on() const;
     /// Called before every window this verifier launches (run, the batch and pipelined launches): the device's
     /// residency table catches up with the host's (the adaptive tier's evictions while its copies are in flight,
     /// STRATA_ADAPT_FETCH's admissions).

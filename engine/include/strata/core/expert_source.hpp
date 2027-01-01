@@ -441,6 +441,9 @@ struct GpuPlanSink {
     /// kernel reads the mapped arena directly; 2 = a copy kernel stages it inside the graph.  For 1 and 2 `ptr2`
     /// holds the arena's device alias.
     int pcie_mode = 0;
+    /// STRATA_PCIE_MERGE=1 (pcie_mode 2): the PCIe groups are appended to the VRAM list (`ptr` = where the graph's fetch
+    /// puts the blob), so one grouped launch runs both; `ptr2` / `dst2` / counts[2] only drive the fetch.
+    bool merge_pcie = false;
     int32_t cpu_jobs = 0;   ///< host only: the distinct experts the pool computes for the layer just published
     float* hit_out_dev = nullptr;   ///< device address of this group's hit_out buffer on the primary GPU (P2P peer scatter)
     bool conditional_x[2] = {true, true};      ///< doorbell tests residency on the first / repeated pass

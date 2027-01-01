@@ -6618,6 +6618,16 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     d.fs->mark_landed(d.layers, fs_wait_exp[w]);
                 }
             }
+            if (P.merge_pcie && P.pcie_mode == 2 && P.dst2 != nullptr) {   // STRATA_PCIE_MERGE: one list; groups + fetches <= n <= cap
+                for (int q = 0; q < fetches; ++q) {
+                    if (d.fetch_admit <= 0 || P.dst2[q] == 0)
+                        P.dst2[q] = P.staging + (unsigned long long) q * (unsigned long long) bb;
+                    P.ptr[groups + q] = P.dst2[q];
+                    P.start[groups + q] = P.start2[q];
+                }
+                P.start[groups + fetches] = P.start2[fetches];
+                groups += fetches;
+            }
             P.counts[0] = groups;
             P.counts[1] = entries;
             P.counts[2] = fetches;

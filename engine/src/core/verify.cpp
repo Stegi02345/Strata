@@ -5925,9 +5925,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     cudaEventRecord(ev_pc_join_, pc_cs_);
                 }
                 stamp(l, 19, grp);
+                const bool merge = pcie_merge_on() && !use_skip;
+                if (merge) {   // STRATA_PCIE_MERGE: the plan is complete at flagA (pcie_mode 2), its list holds both shares
+                    const int64_t per = G == 2 ? staging_blobs_ / 2 : staging_blobs_;
+                    strata::dispatch::note("experts layer: pcie_merge=1 (fetch, then one grouped launch)");
+                    fetch_blobs(p_ptr2, p_counts + 2, staging_ + (size_t) (grp * per) * lay.max_blob, (int64_t) lay.blob_bytes(l),
+                                (int) per, cs, (const unsigned long long*) (pl + dst2_off_));
+                }
                 grouped(p_ptr, p_start, p_counts, 0, hit_out, true);
                 stamp(l, 20, grp);
-                if (!pc_side) pcie_share();
+                if (!pc_side && !merge) pcie_share();
             }
             if (!l2pf.empty() && !use_skip && l + 1 < le_ && l2pf[(size_t) (l + 1)].n > 0 && sh_stream_on() && sh_cs_ != nullptr &&
                 ev_fork_ != nullptr && ev_join_ != nullptr) {
@@ -8368,6 +8375,16 @@ void Verifier::pcie_balance_window(int64_t steps, int G) {
     M.solve();
 }
 
+bool Verifier::pcie_merge_on() const {
+    static const bool on = [] { const char* v = std::getenv("STRATA_PCIE_MERGE"); return v != nullptr && v[0] == '1'; }();
+#if STRATA_EXPERT_NIBBLE_BUILT
+    return false;   // VRAM slots may hold another layout than the fetched blobs
+#else
+    return on && sink_.pcie_mode == 2 && !device_plan_ && !device_hits_ && !device_pcie_fill_ && !pcie_fetch_overlap_ &&
+           pc_cs_ == nullptr && m_bal_ == nullptr && remote_opt_ == nullptr && peer_ == nullptr;
+#endif
+}
+
 void Verifier::set_plan_slot(int grp) {
     const int64_t cap = sink_.cap;
     int32_t* base = h_plan_ + (size_t) grp * (size_t) plan_i32_;
@@ -8386,6 +8403,7 @@ void Verifier::set_plan_slot(int grp) {
     sink_.staging = (unsigned long long) (staging_ + (size_t) (grp * per) * strata::kernels::cpu::expert_layout().max_blob);
     sink_.device_hits_only = !last_batch_ && device_hits_active();
     sink_.host_zeroes_hits = false;
+    sink_.merge_pcie = pcie_merge_on();
     sink_.staging_cap = per;
     const int tb = G == 2 && grp == 1 ? (last_t_ + 1) / 2 : 0;
     // STRATA_P2P_DECODE_SCATTER=1 (opt-in; #6023 had it always on): the decode peer writes its experts' outputs straight into this
