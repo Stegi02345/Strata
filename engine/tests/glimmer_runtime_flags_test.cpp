@@ -400,15 +400,15 @@ void test_prefill_mxfp8_tristate() {
 void test_sm86_prefill_and_suffix_opt_ins() {
     const EnvEntry none[] = {{"GLIMMER_UNRELATED", "1"}};
     const GlimmerRuntimeFlags d = GlimmerRuntimeFlags::from_env(make_lookup(none));
-    assert(!d.suffix_adapt);
+    assert(!d.sm86_fp16_ffn && !d.suffix_adapt);
     const EnvEntry on[] = {
-        {"GLIMMER_SUFFIX_ADAPT", "1"}};
+        {"GLIMMER_SM86_FP16_FFN", "1"}, {"GLIMMER_SUFFIX_ADAPT", "1"}};
     const GlimmerRuntimeFlags f = GlimmerRuntimeFlags::from_env(make_lookup(on));
-    assert(f.suffix_adapt);
+    assert(f.sm86_fp16_ffn && f.suffix_adapt);
     const EnvEntry bad[] = {
-        {"GLIMMER_SUFFIX_ADAPT", ""}};
+        {"GLIMMER_SM86_FP16_FFN", "maybe"}, {"GLIMMER_SUFFIX_ADAPT", ""}};
     const GlimmerRuntimeFlags b = GlimmerRuntimeFlags::from_env(make_lookup(bad));
-    assert(!b.suffix_adapt);
+    assert(!b.sm86_fp16_ffn && !b.suffix_adapt);
 }
 
 void test_sm86_tristate_and_int8_prefill() {
