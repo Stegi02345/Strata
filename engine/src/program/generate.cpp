@@ -24945,7 +24945,8 @@ int main(int argc, char** argv) {
         // and the job thread never touches host_res or drive.d.usage (it works on the snapshots a_usage / a_res).
         // Anything that gives a slot to something else (kvg_ensure's quiesce, a prompt's lend) calls adapt_quiesce first.
         // (`out` < 0: the slot is empty, STRATA_REFILL_LATE)
-        struct ASwap { int32_t layer, in, out, slot; int home; int64_t j; bool exchange; const uint8_t* from; };
+        // `out_layer`: the evicted expert's layer (`layer` unless STRATA_ADAPT_XLAYER)
+        struct ASwap { int32_t layer, in, out, slot; int home; int64_t j; bool exchange; const uint8_t* from; int32_t out_layer; };
         struct AHome { strata::core::ExpertCache* cache; cudaStream_t stream; cudaEvent_t ev; int dev; bool used; };
         enum class AState { Idle, Pick, CopyBack, SwapIn, RamFence, Commit };
         AState astate = AState::Idle;
@@ -24991,6 +24992,32 @@ int main(int argc, char** argv) {
                                      "shows the swaps hold the windows up (--adapt-async 0 or STRATA_ADAPT_ASYNC=0: never)\n");
             }
         }
+        // STRATA_ADAPT_XLAYER=1 (opt-in; the arena mode of this tier on one GPU, a pack with one blob size per layer): a round
+        // ranks the candidates and the victims of all layers with the same blob size together, so a slot follows the routing
+        // counts from one layer to another.  Unset, a slot stays with its layer.
+        const bool a_xlayer_env = a_env("STRATA_ADAPT_XLAYER", 0) != 0;
+        const bool a_xlayer = a_xlayer_env && a_arena && o.adapt_async && !ahomes.empty() && stages.empty() && !multi_gpu &&
+#if defined(STRATA_HAVE_Q4S)
+                              !strata::kernels::cpu::expert_layout().sk &&
+#endif
+                              !peer.valid();
+        int64_t a_cross = 0;                          // the swaps landed whose slot changed its layer
+        std::vector<std::vector<int32_t>> a_groups;   // the layers whose slots are interchangeable
+        if (a_xlayer) {
+            std::map<std::pair<uint64_t, uint64_t>, size_t> seen;
+            for (int64_t l = 0; l < g.n_layers; ++l) {
+                const std::pair<uint64_t, uint64_t> key{(uint64_t) nib::slot_bytes(l),
+                                                        (uint64_t) strata::kernels::cpu::expert_layout().blob_bytes(l)};
+                const auto it = seen.emplace(key, a_groups.size());
+                if (it.second) a_groups.emplace_back();
+                a_groups[it.first->second].push_back((int32_t) l);
+            }
+            std::fprintf(stderr, "strata serve: STRATA_ADAPT_XLAYER=1: the adaptive tier swaps across layers of the same expert size "
+                                 "(%zu groups of %lld layers)\n", a_groups.size(), (long long) g.n_layers);
+        } else if (a_xlayer_env) {
+            std::fprintf(stderr, "strata serve: STRATA_ADAPT_XLAYER=1 is ignored: it needs --adapt-async 1 over the expert arena, one GPU "
+                                 "and one expert size per layer\n");
+        }
         // STRATA_REFILL_LATE=1 (opt-in; the arena mode of this tier on one GPU): the cache slots a prompt borrowed are not refilled before its first
         // window.  Their experts stay marked missing (the CPU computes them, as while the slots were lent) and come back
         // between the windows, the most routed first, STRATA_REFILL_LATE_BATCH (default 64) per step; no swap starts
@@ -25021,10 +25048,31 @@ int main(int argc, char** argv) {
             h.used = true;
         };
         auto a_pick = [&]() {   // step 1's choice (host work)
-            struct C { float gain; int32_t layer, in, out; };
+            struct C { float gain; int32_t layer, in, out, out_layer; };
             std::vector<C> all;
             std::vector<std::pair<float, int32_t>> cand, vict;
-            for (int64_t l = 0; l < g.n_layers; ++l) {
+            for (const auto& grp : a_groups) {   // STRATA_ADAPT_XLAYER: `second` is layer * n_expert + expert
+                cand.clear();
+                vict.clear();
+                for (const int32_t l : grp)
+                    for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
+                        const int32_t i = l * (int32_t) g.n_expert + e;
+                        if (a_res[(size_t) i] >= 0) vict.emplace_back(a_usage[(size_t) i], i);
+                        else if (a_usage[(size_t) i] >= 2.0f && !helper_holds(l, e)) cand.emplace_back(a_usage[(size_t) i], i);
+                    }
+                const size_t nc = std::min({cand.size(), vict.size(), (size_t) a_cap});
+                std::partial_sort(cand.begin(), cand.begin() + (ptrdiff_t) nc, cand.end(),
+                                  [](auto& a, auto& b) { return a.first > b.first; });
+                std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) nc, vict.end(),
+                                  [](auto& a, auto& b) { return a.first < b.first; });
+                for (size_t i = 0; i < nc; ++i) {
+                    if (cand[i].first < vict[i].first + o.adapt_min_gain) break;
+                    const int32_t n = (int32_t) g.n_expert;
+                    all.push_back({cand[i].first - vict[i].first, cand[i].second / n, cand[i].second % n, vict[i].second % n,
+                                   vict[i].second / n});
+                }
+            }
+            for (int64_t l = 0; !a_xlayer && l < g.n_layers; ++l) {
                 cand.clear();
                 vict.clear();
                 const float* u = a_usage.data() + l * g.n_expert;
@@ -25040,15 +25088,17 @@ int main(int argc, char** argv) {
                                   [](auto& a, auto& b) { return a.first < b.first; });
                 for (size_t i = 0; i < nc; ++i) {
                     if (cand[i].first < vict[i].first + o.adapt_min_gain) break;
-                    all.push_back({cand[i].first - vict[i].first, (int32_t) l, cand[i].second, vict[i].second});
+                    all.push_back({cand[i].first - vict[i].first, (int32_t) l, cand[i].second, vict[i].second, (int32_t) l});
                 }
             }
             std::sort(all.begin(), all.end(), [](const C& a, const C& b) { return a.gain > b.gain; });
             aswaps.clear();
             for (const C& c : all) {
                 if ((int64_t) aswaps.size() >= a_cap) break;
-                const int32_t slot = a_res[(size_t) c.layer * g.n_expert + c.out];
+                const int32_t slot = a_res[(size_t) c.out_layer * g.n_expert + c.out];
                 if (slot < 0) continue;
+                if (c.out_layer != c.layer &&   // (STRATA_ADAPT_XLAYER) never more bytes than the slot holds
+                    (uint64_t) ahomes[0].cache->slot_capacity(slot) < (uint64_t) strata::kernels::cpu::expert_layout().blob_bytes(c.layer)) continue;
 #if defined(STRATA_HAVE_Q4S)
                 const int hi = multi_gpu ? stage_of(c.layer) : 0;
                 const auto& alay = strata::kernels::cpu::expert_layout();
@@ -25063,7 +25113,7 @@ int main(int argc, char** argv) {
                 const bool x = !a_arena && src.has_resident(c.layer, c.in) && !src.has_resident(c.layer, c.out);
                 aswaps.push_back({c.layer, c.in, c.out, slot, multi_gpu ? stage_of(c.layer) : 0, (int64_t) aswaps.size(), x,
 #endif
-                                  nullptr});
+                                  nullptr, c.out_layer});
             }
         };
         auto a_back = [&](int hi) {   // step 1's copies back (D2H) from home hi's cache, then its event
@@ -25206,7 +25256,8 @@ int main(int argc, char** argv) {
             if (!drain && apatch_now()) {
                 const size_t lo = in ? a_rng.landed_begin(false) : 0, hi = in ? a_rng.landed_end(false, aswaps.size()) : aswaps.size();
                 for (size_t i = lo; i < hi; ++i)
-                    drive.d.res_dirty_idx.push_back((int32_t) (aswaps[i].layer * g.n_expert + (in ? aswaps[i].in : aswaps[i].out)));
+                    drive.d.res_dirty_idx.push_back((int32_t) (in ? aswaps[i].layer * g.n_expert + aswaps[i].in
+                                                                  : aswaps[i].out_layer * g.n_expert + aswaps[i].out));
                 drive.d.res_dirty = true;
             } else if (res_upload() == cudaSuccess && apatch) {
                 drive.d.res_dirty = false;
@@ -25284,7 +25335,7 @@ int main(int argc, char** argv) {
                     size_t k = 0;
                     for (size_t i = 0; i < aswaps.size(); ++i) {
                         const ASwap w = aswaps[i];
-                        const size_t out = (size_t) w.layer * g.n_expert + w.out;
+                        const size_t out = (size_t) w.out_layer * g.n_expert + w.out;
                         if (host_res[out] != w.slot) continue;   // the table moved since the snapshot: not this one
                         if (w.exchange && !src.stage_exchange(w.layer, w.in, w.out, w.j)) {
                             std::fprintf(stderr, "strata serve: adaptive tier: stage_exchange refused layer %d in %d out %d\n",
@@ -25292,7 +25343,7 @@ int main(int argc, char** argv) {
                             return false;
                         }
                         host_res[out] = strata::core::kNotResident;   // the CPU computes it from the next window on
-                        srcp->prefetch(w.layer, w.out);
+                        srcp->prefetch(w.out_layer, w.out);
                         aswaps[k++] = w;
                     }
                     aswaps.resize(k);
@@ -25325,6 +25376,7 @@ int main(int argc, char** argv) {
                     for (size_t i = a_rng.landed_begin(pl); i < a_rng.landed_end(pl, aswaps.size()); ++i) {   // (the batch just landed)
                         const ASwap& w = aswaps[i];
                         host_res[(size_t) w.layer * g.n_expert + w.in] = w.slot;
+                        if (a_xlayer && w.out >= 0 && w.out_layer != w.layer) ++a_cross;
                         srcp->release(w.layer, w.in);
                     }
                     if (pl) a_res_dirty = true;
@@ -42595,6 +42647,7 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata serve: asynchronous adaptive tier: %lld rounds, %lld experts swapped in, "
                                      "%.1f ms per round (start to flip, between windows)",
                              (long long) a_rounds, (long long) a_swapped, a_rounds > 0 ? a_ms / (double) a_rounds : 0.0);
+            if (ajob && a_xlayer) std::fprintf(stderr, ", %lld of them across layers", (long long) a_cross);
             if (ajob) {
                 if (a_arena)
                     std::fprintf(stderr, " (arena, copy-in only, batch %zu, wait %d, pick %s %.2f ms/round)\n", a_batch,
