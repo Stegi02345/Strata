@@ -1945,10 +1945,10 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
         if (wide_cycles)
             std::fprintf(stderr, "[ncx] E9_WIDE_VERIFY wide_cycles=%llu max_t=%d\n", wide_cycles, wide_max_t_used);
         if (e.tier.cpu_short_layers > cs_l0)
-            std::fprintf(stderr, "[ncx] SHORT_PREFILL_HYBRID layers=%llu cpu_experts=%llu cpu_pairs=%llu\n",
+            std::fprintf(stderr, "[ncx] SHORT_PREFILL_HYBRID layers=%llu cpu_experts=%llu cpu_pairs=%llu, CPU time x%.2f of the estimate\n",
                          (unsigned long long)(e.tier.cpu_short_layers - cs_l0),
                          (unsigned long long)(e.tier.cpu_short_experts - cs_e0),
-                         (unsigned long long)(e.tier.cpu_short_pairs - cs_p0));
+                         (unsigned long long)(e.tier.cpu_short_pairs - cs_p0), e.cpu_short_adj);
         std::fflush(stdout);
         e.learn_merge();
     }
