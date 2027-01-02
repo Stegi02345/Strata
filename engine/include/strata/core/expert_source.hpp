@@ -694,6 +694,10 @@ struct ExpertDispatch {
     /// Plan v0.3 P6: decayed routing counts per (layer, expert) during decode (sized by the caller; empty = off),
     /// which the driver uses to swap the most-routed missing experts into the VRAM tier between rounds.
     std::vector<float> usage;
+    /// STRATA_LOOP_SHARE: per layer, the layer whose slots it uses (`layer_canon[l] == l`: its own).  The routing counts
+    /// of all its passes go to that layer's row of `usage`; `host_res` has the same slots in every pass's row (the driver
+    /// keeps them equal).  Null (the default): every layer is its own.
+    const int32_t* layer_canon = nullptr;
     /// The adaptive tier's evictions reach the device's table before the next window, not when the round's copies
     /// land: until then doorbell_publish_res can skip a layer's activation while the pool computes an evicted expert
     /// from the one published before.  The driver sets it where the tier does not wait for its copies
@@ -1446,6 +1450,11 @@ public:
     /// Plan v0.3 P6: a native pack without experts.bin takes its experts from the model's GGUF: `native` is the
     /// --native shard, and native_experts.txt names the other shards beside it (per layer, or per role in v4).
     void set_gguf(const std::string& native) { gguf_ = native; }
+    /// STRATA_LOOP_SHARE=2, BEFORE open(): layers that run the same experts get one place in the arena.  `owners[l]` is the layer
+    /// whose blobs layer `l` reads (`owners[l] == l`: its own; an owner comes before the layers that use it).  The others are not
+    /// read from the GGUF.  Only this arena's offsets change, expert_layout() keeps one blob per layer.  open() says whether it
+    /// was done.  Never called or empty: one place per layer.
+    void set_layer_owners(std::vector<int32_t> owners) { owners_ = std::move(owners); }
     void close();
 
     bool mapped() const { return base_ != nullptr; }
@@ -1534,6 +1543,11 @@ private:
     // pin by need: the arena's page-aligned blob stride (see PadMap); `padded_` false = the packed experts.bin layout
     bool padded_ = false;
     PadMap pad_;
+    // set_layer_owners: the owners asked for; after open(), when they are shared, each layer's place in the arena and its
+    // registration slice (both empty: the packed layout, one slice per layer)
+    std::vector<int32_t> owners_;
+    std::vector<uint64_t> shared_off_;
+    std::vector<int32_t> slice_of_;
     /// where blob (layer, expert) starts in the arena: the ONE address function of this class
     uint64_t arena_off(int64_t layer, int64_t expert) const;
     std::vector<std::pair<int32_t, int32_t>> pin_pairs_;
@@ -1648,11 +1662,13 @@ private:
 };
 #endif
 /// Fills `dst` (lay.total bytes, the experts.bin layout) from the GGUF files, one role at a time.
+/// `owners` (optional): a layer with owners[l] != l is not read, its offset in `lay` is its owner's.
 /// `unbuffered`: each chunk read past the file cache (Windows); `ready`: layer l is written only once
 /// *ready > l + 1 (an arena that is still being registered).
 /// `pad` (optional): the destination is the page-aligned padded layout (pin by need), see PadMap.
 LoadStats load_experts_gguf(const std::string& native, uint8_t* dst, const strata::kernels::cpu::ExpertLayout& lay,
                             int threads, bool unbuffered = false, const std::atomic<int>* ready = nullptr,
-                            const PadMap* pad = nullptr, bool drop_behind = false);
+                            const PadMap* pad = nullptr, bool drop_behind = false,
+                            const std::vector<int32_t>* owners = nullptr);
 
 }  // namespace strata::core

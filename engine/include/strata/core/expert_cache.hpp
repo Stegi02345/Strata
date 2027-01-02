@@ -208,6 +208,10 @@ public:
     /// `(layer, expert)` -> slot index, or `kNotResident`.  Bounds-checked: a bad layer or expert returns
     /// `kNotResident` rather than reading whatever is adjacent in the table.
     int32_t slot_of(int64_t layer, int64_t expert) const;
+    /// STRATA_LOOP_SHARE: layers that run the same experts hold one set of slots.  `canon[l]` is the layer that owns the
+    /// slots of layer `l` (`canon[l] == l` for an owner); `slot_of` and `admit` go to the owner's row.  Not owned, must
+    /// outlive the cache; null (the default): every layer is its own.
+    void set_layer_canon(const int32_t* canon) { layer_canon_ = canon; }
     /// Claims the next free slot for `(layer, expert)`.  Returns the slot, or `kNotResident` when the cache is
     /// full - **it never evicts**, because eviction policy is a measured question (`R4.1`'s LFU-decay vs LRU
     /// sweep) and a placeholder policy would set the hit rate that everything downstream is then sized against.
@@ -372,6 +376,7 @@ private:
     std::shared_ptr<class SyclFixedExpertArena> sycl_fixed_arena_;
 #endif
     std::vector<int32_t> residency_;   ///< [n_layers * n_expert] -> slot or kNotResident
+    const int32_t* layer_canon_ = nullptr;   ///< STRATA_LOOP_SHARE: set_layer_canon (the owners' rows alone are used)
     int64_t slots_ = 0;
     int64_t n_layers_ = 0;
     int64_t n_expert_ = 0;
