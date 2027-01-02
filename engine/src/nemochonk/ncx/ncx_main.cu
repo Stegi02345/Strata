@@ -1179,7 +1179,7 @@ struct Engine {
     int cpu_threads = -1, cpu_admit = 3;
     static constexpr int CPU_SHORT_MAX_T = 128;
     static constexpr size_t CPU_SHORT_MAX_JOBS = 512;
-    int cpu_short_max_t = [] { const char* v = std::getenv("NCX_CPU_SHORT_T"); return v ? std::max(0, std::min(256, std::atoi(v))) : CPU_SHORT_MAX_T; }();
+    int cpu_short_max_t = [] { const char* v = std::getenv("NCX_CPU_SHORT_T"); return v ? std::max(0, std::min(4096, std::atoi(v))) : CPU_SHORT_MAX_T; }();
     size_t cpu_jobs_cap = 8 * TOPK;
     double cpu_short_job_s = 0.0;      // measured amortized CPU wall seconds per 1-token expert in batch mode
     double cpu_short_ref_bytes = 0.0;  // mean slab bytes of the short-prefill calibration batch
@@ -1187,6 +1187,7 @@ struct Engine {
     double cpu_short_adj = 1.0;        // measured / estimated CPU time of the batches so far (moving average)
     double cpu_short_copy = std::getenv("NCX_CPU_SHORT_COPY") ? std::max(0.1, std::atof(std::getenv("NCX_CPU_SHORT_COPY"))) : 1.0;  // cost of an expert copy relative to its bytes at the measured link rate
     double cpu_short_cost(size_t k) const { return (double)(k / 8) * cpu_short_rel[8] + cpu_short_rel[k % 8]; }
+    std::vector<uint8_t> zf_row;
     double link_gbs = 0;  // measured pinned H2D bandwidth at load (CPU-expert policy, nc-vast)
     double cpu_calib_ratio = std::getenv("NCX_CPU_CALIB_RATIO") ? std::atof(std::getenv("NCX_CPU_CALIB_RATIO")) : 1.0;
     bool cpu_calib = false;  // sp-itl: fast link, CPU experts kept only if the timed CPU path beats the copy path
@@ -4093,10 +4094,10 @@ void Engine::setup_experts() {
         if (thr > 0) {
             const size_t cpu_t = (size_t)std::max(1, std::min(Tmax, 8));
             const size_t cpu_t_alloc = (cpu_short_max_t > 8 && !arch.integrated)
-                ? (size_t)std::max<int>((int)cpu_t, std::min(Tmax, cpu_short_max_t))
+                ? (size_t)std::max<int>((int)cpu_t, std::min(std::max(Tmax, pp_max), cpu_short_max_t))  // above Tmax: one borrowed block (pp_begin)
                 : cpu_t;
             cpu_jobs_cap = (cpu_t_alloc > 8)
-                ? std::max<size_t>(cpu_t * TOPK, (size_t)std::min<int>((int)cpu_t_alloc * TOPK, (cpu_short_max_t > 128) ? 1024 : (int)CPU_SHORT_MAX_JOBS))
+                ? std::max<size_t>(cpu_t * TOPK, (size_t)std::min<int>((int)cpu_t_alloc * TOPK, (cpu_short_max_t > 1024) ? 2048 : (cpu_short_max_t > 128) ? 1024 : (int)CPU_SHORT_MAX_JOBS))
                 : (cpu_t * TOPK);
             cpool.reset(new ncx::NcxCpuExpertPool(thr, pack.e8p));
             cpool->set_opt(opt(65536), opt(131072), opt(67108864));  // also for the calibration runs below
@@ -6704,7 +6705,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         ++pf_gi;
     };
 #if !defined(STRATA_USE_HIP)
-    if (pf_pipe) { pf_issue(); pf_issue(); }
+    if (pf_pipe) { pf_issue(); if (cpu_list.empty()) pf_issue(); }  // with CPU experts: the second group is queued after their start
 #endif
     // resident experts first: no copies
     if (!resident.empty()) {
@@ -6808,7 +6809,19 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         }
     }
     if (!cpu_list.empty()) {
-        for (int i = 0; i < T * LAT; ++i) h_zf[(size_t)i] = bf2f_host(h_lat[(size_t)i]);
+        if (T <= 8) for (int i = 0; i < T * LAT; ++i) h_zf[(size_t)i] = bf2f_host(h_lat[(size_t)i]);
+        else {  // only the rows a CPU expert reads
+            zf_row.assign((size_t)T, 0);
+            for (int e : cpu_list)
+                for (int p : by_e[(size_t)e]) {
+                    const size_t r = (size_t)(p / TOPK);
+                    if (zf_row[r]) continue;
+                    zf_row[r] = 1;
+                    const uint16_t* s = h_lat.data() + r * LAT;
+                    float* d = h_zf.data() + r * LAT;
+                    for (int i = 0; i < LAT; ++i) d[i] = bf2f_host(s[i]);
+                }
+        }
         for (int e : cpu_list) {
             const int g = base_g + e;
             const ncx::Expert& x = pack.experts[(size_t)g];
@@ -6869,6 +6882,9 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         } else
         cpool->submit(cjobs.data(), (int)cjobs.size(), cpu_gate ? (volatile uint32_t*)(fs_host + 16) : nullptr, fs_gate_seq + 1);
     }
+#if !defined(STRATA_USE_HIP)
+    if (pf_pipe && pf_gi == 1) pf_issue();
+#endif
     if (took >= 0) {  // after the submit: the CPU starts first, the copy is the first of this layer on stc
         const int g = base_g + took;
         fetch_expert(g, tier.res[(size_t)g], stc);
