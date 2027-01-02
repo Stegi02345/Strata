@@ -397,6 +397,20 @@ void test_prefill_mxfp8_tristate() {
     assert(fb.prefill_mxfp8_override == -1 && !fb.prefill_mxfp8);
 }
 
+void test_sm86_prefill_and_suffix_opt_ins() {
+    const EnvEntry none[] = {{"GLIMMER_UNRELATED", "1"}};
+    const GlimmerRuntimeFlags d = GlimmerRuntimeFlags::from_env(make_lookup(none));
+    assert(!d.sm86_fp16_ffn && !d.split_sampler && !d.suffix_adapt);
+    const EnvEntry on[] = {
+        {"GLIMMER_SM86_FP16_FFN", "1"}, {"GLIMMER_SUFFIX_ADAPT", "1"}, {"GLIMMER_SPLIT_SAMPLER", "1"}};
+    const GlimmerRuntimeFlags f = GlimmerRuntimeFlags::from_env(make_lookup(on));
+    assert(f.sm86_fp16_ffn && f.split_sampler && f.suffix_adapt);
+    const EnvEntry bad[] = {
+        {"GLIMMER_SM86_FP16_FFN", "maybe"}, {"GLIMMER_SUFFIX_ADAPT", ""}, {"GLIMMER_SPLIT_SAMPLER", "maybe"}};
+    const GlimmerRuntimeFlags b = GlimmerRuntimeFlags::from_env(make_lookup(bad));
+    assert(!b.sm86_fp16_ffn && !b.split_sampler && !b.suffix_adapt);
+}
+
 void test_sm86_tristate_and_int8_prefill() {
     const EnvEntry env_zero[] = {
         {"GLIMMER_Q4K_GROUP_REPACK", "0"},
@@ -448,6 +462,7 @@ int main() {
     test_legacy_presence_flags();
     test_prefill_mxfp8_tristate();
     test_sm86_tristate_and_int8_prefill();
+    test_sm86_prefill_and_suffix_opt_ins();
     test_from_process_env_smoke();
     std::puts("glimmer_runtime_flags_test passed");
     return 0;

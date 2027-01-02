@@ -849,6 +849,48 @@ __global__ void k_f32_to_f16_rowscale(const float* __restrict__ x, __half* __res
     }
 }
 
+// SwiGLU directly on scaled FP16 gate/up activations: act = silu(g) * u, rescaled per token row and written back
+// to g16. Same arithmetic as k_f16_to_f32_rowscale + k_swiglu_inplace + k_f32_to_f16_rowscale without FP32 buffers.
+// row_scale[t] holds the input scale of the gate/up projections on entry and the scale of the new row on exit.
+__global__ void k_swiglu_f16_rowscale(__half* __restrict__ g16, const __half* __restrict__ u16,
+                                      float* __restrict__ row_scale, float s_g, float s_u, int T, int K) {
+    const int t = blockIdx.x;
+    if (t >= T) return;
+    auto* gr = reinterpret_cast<__half2*>(g16 + static_cast<size_t>(t) * static_cast<size_t>(K));
+    const auto* ur = reinterpret_cast<const __half2*>(u16 + static_cast<size_t>(t) * static_cast<size_t>(K));
+    const float sg = row_scale[t] * s_g, su = row_scale[t] * s_u;
+    const int K2 = K >> 1;
+    auto act = [&](int i) -> float2 {
+        const float2 g0 = __half22float2(gr[i]);
+        const float2 u0 = __half22float2(ur[i]);
+        const float gx = g0.x * sg, gy = g0.y * sg;
+        const float ux = u0.x * su, uy = u0.y * su;
+        return make_float2((gx / (1.0f + expf(-gx))) * ux, (gy / (1.0f + expf(-gy))) * uy);
+    };
+    float amax = 0.0f;
+    for (int i = threadIdx.x; i < K2; i += blockDim.x) {
+        const float2 a = act(i);
+        amax = fmaxf(amax, fmaxf(fabsf(a.x), fabsf(a.y)));
+    }
+    for (int off = 16; off > 0; off >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+    __shared__ float sm[8];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    if (lane == 0) sm[warp] = amax;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float m = 0.0f;
+        for (int w = 0; w < 8; ++w) m = fmaxf(m, sm[w]);
+        row_scale[t] = (m > 1e-12f) ? (m * (1.0f / 16.0f)) : 1.0f;
+        sm[0] = (m > 1e-12f) ? (16.0f / m) : 0.0f;
+    }
+    __syncthreads();
+    const float inv = sm[0];
+    for (int i = threadIdx.x; i < K2; i += blockDim.x) {
+        const float2 a = act(i);
+        gr[i] = __floats2half2_rn(a.x * inv, a.y * inv);
+    }
+}
+
 __global__ void k_f16_to_f32_rowscale(const __half* __restrict__ y16, float* __restrict__ y32,
                                       const float* __restrict__ s_x, float extra_s,
                                       int tile_n, int T, int N, int row0) {
@@ -1482,6 +1524,7 @@ struct GlimmerEngine::Impl {
     GlimmerArchClass arch_class = GlimmerArchClass::Unknown;
     bool use_fp8_prefill = false;
     bool use_sm86_fast_prefill = false;
+    bool use_sm86_fp16_ffn = false; // scaled FP16 gate/up arenas for prefill chunks above 64 tokens (GLIMMER_SM86_FP16_FFN)
     bool use_nvfp4_prefill = true;
     bool use_suffix = true;
     bool use_ze_spec = false;
@@ -3113,10 +3156,21 @@ struct GlimmerEngine::Impl {
 
             // Lifetime-aliased activation arenas (Arena A: Q/K/V/gate/attn_out & FFN gate/act; Arena B: branch & FFN up)
             const size_t q_dim = static_cast<size_t>(cfg.n_head) * static_cast<size_t>(cfg.head_dim);
-            const size_t arena_a_floats = static_cast<size_t>(kMaxChunk) *
-                                          std::max<size_t>(static_cast<size_t>(I), 3u * q_dim + 2048u);
-            const size_t arena_b_floats = static_cast<size_t>(kMaxChunk) *
-                                          std::max<size_t>(static_cast<size_t>(I), static_cast<size_t>(H));
+            // GLIMMER_SM86_FP16_FFN: chunks above 64 tokens keep gate/up in FP16, so the arenas need I/2 floats per token.
+            use_sm86_fp16_ffn = flags.sm86_fp16_ffn && use_sm86_fast_prefill && !flags.sm86_int8_prefill &&
+                                w.sm_major == 8 && w.sm_minor == 6 && model.num_gpus == 1 && parallel_slots == 1 &&
+                                !paged_batch_active && !model.df_cfg.enabled && !has_cpu_ffn && (I & 7) == 0 && (H & 7) == 0;
+            for (const auto& lw : model.layers) {
+                for (const GpuMatrix* m : {&lw.wffn_gate, &lw.wffn_up, &lw.wffn_down}) {
+                    if (is_float_qtype(m->qtype) || m->packed || m->nvfp4_prepacked) use_sm86_fp16_ffn = false;
+                }
+            }
+            const size_t ffn_row_floats = use_sm86_fp16_ffn ? static_cast<size_t>(I) / 2u : static_cast<size_t>(I);
+            const size_t min_ffn_floats = 64u * static_cast<size_t>(I); // T <= 64 always uses FP32 activations
+            const size_t arena_a_floats = std::max(min_ffn_floats, static_cast<size_t>(kMaxChunk) *
+                                          std::max<size_t>(ffn_row_floats, 3u * q_dim + 2048u));
+            const size_t arena_b_floats = std::max(min_ffn_floats, static_cast<size_t>(kMaxChunk) *
+                                          std::max<size_t>(ffn_row_floats, static_cast<size_t>(H)));
             float* arena_a = w.alloc<float>(arena_a_floats);
             float* arena_b = w.alloc<float>(arena_b_floats);
             w.q         = arena_a;
@@ -3142,7 +3196,19 @@ struct GlimmerEngine::Impl {
                 fp4tc::act_scratch_bytes(kMaxChunk, max_k_pad64),
                 mxfp8::act_fp8_bytes(kMaxChunk, max_k),
                 nvfp4lt::act_fp4_bytes(kMaxChunk, max_k)});
-            uint8_t* shared_act = w.alloc<uint8_t>(act_scratch);
+            // With FP16 FFN arenas the down projection reads its input from arena A, x_f16 only holds H / q_dim rows.
+            const size_t act_scratch_fp16_ffn = std::max<size_t>(
+                64u * static_cast<size_t>(max_k_pad64) * sizeof(float),
+                static_cast<size_t>(kMaxChunk) * std::max<size_t>(static_cast<size_t>(H), q_dim) * sizeof(__half));
+            const size_t act_bytes = use_sm86_fp16_ffn ? act_scratch_fp16_ffn : act_scratch;
+            uint8_t* shared_act = w.alloc<uint8_t>(act_bytes);
+            if (flags.sm86_fp16_ffn) {
+                std::fprintf(stderr, "[glimmer] sm86_fp16_ffn=%d chunk=%d activation buffers %.1f MiB\n",
+                             use_sm86_fp16_ffn ? 1 : 0, kMaxChunk,
+                             (static_cast<double>(arena_a_floats + arena_b_floats +
+                                                  2u * static_cast<size_t>(kMaxChunk) * static_cast<size_t>(H)) * sizeof(float) +
+                              static_cast<double>(act_bytes)) / (1024.0 * 1024.0));
+            }
             w.q8_1  = shared_act;
             w.x_f16 = reinterpret_cast<__half*>(shared_act);
             const size_t ffn_q8_rows = (w.sm_major >= 8) ? 64u : 3u;
@@ -5180,6 +5246,78 @@ struct GlimmerEngine::Impl {
 
     // ---- Shared FFN Layer Helper (Hybrid CPU+GPU Overlap, Fused T=1..3 SwiGLU, TC16, and Prefill) ----
 
+    // One scaled FP16 matrix product of the sm_86 prefill path. Writes either FP16 rows [T, N] (y16) or FP32 rows (y_f32).
+    void sm86_fp16_matmul(DeviceWorkspace& w, const GpuMatrix& mat, const __half* x16, const float* s_x,
+                          __half* y16, float* y_f32, int T) {
+        const int K = mat.n_in, N = mat.n_out, qt = mat.qtype;
+        const float extra_s = (qt == 40) ? mat.nvfp4_scale : 1.0f;
+        const bool big_pool = (w.tile_deq_pool_bytes >= 64ull * kMiB);
+        const size_t y_buf_bytes = big_pool ? (w.tile_deq_pool_bytes / 4u)
+                                            : (DeviceWorkspace::kLtWsBytes - 256u * 1024u);
+        const size_t panel_bytes = big_pool ? (w.tile_deq_pool_bytes - y_buf_bytes) : w.tile_deq_panel_bytes;
+        auto* y_tmp = big_pool ? reinterpret_cast<__half*>(w.tile_deq_buf + panel_bytes)
+                               : reinterpret_cast<__half*>(static_cast<uint8_t*>(w.lt_ws) + 256u * 1024u);
+        size_t rows = (panel_bytes / sizeof(__half)) / static_cast<size_t>(K);
+        if (y16 == nullptr) rows = std::min(rows, (y_buf_bytes / sizeof(__half)) / static_cast<size_t>(T));
+        int max_tile_rows = static_cast<int>(rows);
+        max_tile_rows &= (max_tile_rows >= 64) ? ~63 : ~15;
+        if (max_tile_rows < 16) throw std::runtime_error("sm86 FP16 FFN: unpack pool too small for K=" + std::to_string(K));
+        const __half alpha_h = __float2half(1.0f);
+        const __half beta_h  = __float2half(0.0f);
+        for (int row0 = 0, ti = 0; row0 < N; row0 += max_tile_rows, ++ti) {
+            const int tile_n = std::min(max_tile_rows, N - row0);
+            auto* panel = big_pool
+                ? reinterpret_cast<__half*>(w.tile_deq_buf)
+                : reinterpret_cast<__half*>(w.tile_deq_buf + static_cast<size_t>(ti & 1) * w.tile_deq_panel_bytes);
+            const bool deq_ok = tiled86::is_inplace_tiled(mat.sm86_tiled_kind)
+                ? tiled86::launch_dequant_tiled_fp16(mat.sm86_tiled_kind, mat.d_ptr, panel, row0, tile_n, K, w.stream)
+                : (r4_tiled_ptr(mat) != nullptr
+                    ? tiled86::launch_dequant_r4_tiled_fp16(mat.repack_mode, r4_tiled_ptr(mat), panel, row0, tile_n, K, w.stream)
+                    : ((mat.d_repack != nullptr && mat.repack_mode >= 0)
+                        ? r4::launch_dequant_r4_tile_fp16(mat.repack_mode, mat.d_repack, panel, row0, tile_n, K, w.stream)
+                        : glimmer_dequant_tile_fp16(qt, mat.d_ptr, panel, row0, tile_n, K, w.stream)));
+            if (!deq_ok) throw std::runtime_error("sm86 FP16 FFN: unpack failed for qtype=" + std::to_string(qt));
+            const auto st = cublasGemmEx(
+                w.cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                tile_n, T, K, &alpha_h,
+                panel, CUDA_R_16F, K,
+                x16, CUDA_R_16F, K,
+                &beta_h, (y16 != nullptr) ? (y16 + row0) : y_tmp, CUDA_R_16F, (y16 != nullptr) ? N : tile_n,
+                CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+            if (st != CUBLAS_STATUS_SUCCESS) {
+                throw CudaError("sm86 FP16 FFN: cublasGemmEx failed status=" + std::to_string(int(st)));
+            }
+            if (y16 == nullptr) {
+                const int total = T * tile_n;
+                k_f16_to_f32_rowscale<<<(total + 255) / 256, 256, 0, w.stream>>>(
+                    y_tmp, y_f32, s_x, extra_s, tile_n, T, N, row0);
+            }
+        }
+    }
+
+    // Prefill FFN with gate/up activations kept in scaled FP16: gate -> arena A, up -> arena B, SwiGLU in place in A,
+    // down reads A and writes the FP32 branch to B after up is no longer needed.
+    void run_sm86_fp16_ffn(DeviceWorkspace& w, const GlimmerLayerWeights& lw, int T, int ff_dim) {
+        const int H = model.cfg.n_embd;
+        auto* s_x = reinterpret_cast<float*>(w.lt_ws);
+        if (w.x_f16_fmt != ActBufFormat::Fp16Scaled) {
+            k_f32_to_f16_rowscale<<<T, 256, 0, w.stream>>>(w.x_norm, w.x_f16, s_x, T, H);
+        }
+        auto* g16 = reinterpret_cast<__half*>(w.ffn_g);
+        auto* u16 = reinterpret_cast<__half*>(w.ffn_u);
+        prof_op_cat = 3;
+        sm86_fp16_matmul(w, lw.wffn_gate, w.x_f16, s_x, g16, nullptr, T);
+        sm86_fp16_matmul(w, lw.wffn_up, w.x_f16, s_x, u16, nullptr, T);
+        const float s_g = (lw.wffn_gate.qtype == 40) ? lw.wffn_gate.nvfp4_scale : 1.0f;
+        const float s_u = (lw.wffn_up.qtype == 40) ? lw.wffn_up.nvfp4_scale : 1.0f;
+        k_swiglu_f16_rowscale<<<T, 256, 0, w.stream>>>(g16, u16, s_x, s_g, s_u, T, ff_dim);
+        prof_op_cat = 4;
+        sm86_fp16_matmul(w, lw.wffn_down, g16, s_x, nullptr, w.branch, T);
+        w.x_f16_fmt = ActBufFormat::Invalid; // s_x now belongs to the FFN activation, not to x_norm
+        w.q8_1_valid = false;
+        GLIMMER_CUDA_CHECK(cudaGetLastError());
+    }
+
     void run_gpu_ffn_slice(DeviceWorkspace& w, int l, const GlimmerLayerWeights& lw,
                            int T, int ff_dim, bool is_batched_decode) {
         const int H = model.cfg.n_embd;
@@ -5760,6 +5898,10 @@ struct GlimmerEngine::Impl {
         bool reuse_dn = false;
         if (ffn_fused_done) {
             reuse_dn = true;
+        } else if (use_sm86_fp16_ffn && T > 64) {
+            run_sm86_fp16_ffn(w, lw, T, ff_dim);
+            prof_op_cat = -1;
+            return;
         } else {
             project(w, lw.wffn_gate, w.x_norm, w.ffn_g, T, reuse_ffn_q8, is_batched_decode);
             project(w, lw.wffn_up, w.x_norm, w.ffn_u, T, true, is_batched_decode);
@@ -7872,6 +8014,25 @@ struct GlimmerEngine::Impl {
         out_accepted = 0;
         while (out_accepted < count - 1 && h_out_acc.get()[out_accepted]) ++out_accepted;
         return std::vector<int32_t>(h_out_ids.get(), h_out_ids.get() + count);
+    }
+
+    // Samples one token from logits row 0 into argmax_ids[0].
+    void launch_exp_race_one(DeviceWorkspace& w, const SampleOptions& opts, float inv_temp,
+                             uint64_t ze_seed, uint64_t abs_pos) {
+        const int vocab = model.cfg.vocab_size;
+        constexpr int kSplits = 32; // 32 * 64 candidates fit into topk_part
+        if (flags.split_sampler && w.topk_part != nullptr && (vocab & 3) == 0 &&
+            opts.top_k > 0 && opts.top_k <= 64 && opts.top_k < vocab) {
+            kernels::k_exp_race_split_s1<<<kSplits, 256, 0, w.stream>>>(
+                w.logits, w.topk_part, vocab, opts.top_k, kSplits);
+            kernels::k_exp_race_split_s2<<<1, 256, 0, w.stream>>>(
+                w.topk_part, w.argmax_ids, vocab, inv_temp, opts.top_k, opts.top_p, opts.min_p,
+                ze_seed, abs_pos, kSplits);
+            return;
+        }
+        kernels::k_verify_exp_race<<<1, 256, 0, w.stream>>>(
+            w.logits, nullptr, w.argmax_ids, nullptr,
+            vocab, inv_temp, opts.top_k, opts.top_p, opts.min_p, ze_seed, abs_pos);
     }
 
     std::vector<int32_t> verify_tokens_ze(int count, const int32_t* h_draft_ids,
@@ -10198,10 +10359,7 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
             auto& w = impl_->ws[td];
             GLIMMER_CUDA_CHECK(cudaSetDevice(td));
             const float inv_temp = 1.0f / std::max(1e-5f, opts.temperature);
-            kernels::k_verify_exp_race<<<1, 256, 0, w.stream>>>(
-                w.logits, nullptr, w.argmax_ids, nullptr,
-                cfg.vocab_size, inv_temp, opts.top_k, opts.top_p, opts.min_p,
-                ze_seed, static_cast<uint64_t>(pos - 1));
+            impl_->launch_exp_race_one(w, opts, inv_temp, ze_seed, static_cast<uint64_t>(pos - 1));
             tok = impl_->read_argmax_one();
         } else {
             tok = impl_->next_token(0, opts, rng);
@@ -10275,6 +10433,9 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
         impl_->suffix.reset(suf_seed, tok);
     }
 
+    SuffixWidthPolicy width_policy;
+    width_policy.reset();
+
     auto emit_one_width1 = [&](bool capture_taps) -> bool {
         impl_->ensure_kv_mapped(pos + 1);
         impl_->forward_target(&tok, 1, pos,
@@ -10291,15 +10452,13 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
                 auto& w = impl_->ws[td];
                 GLIMMER_CUDA_CHECK(cudaSetDevice(td));
                 const float inv_temp = 1.0f / std::max(1e-5f, opts.temperature);
-                kernels::k_verify_exp_race<<<1, 256, 0, w.stream>>>(
-                    w.logits, nullptr, w.argmax_ids, nullptr,
-                    cfg.vocab_size, inv_temp, opts.top_k, opts.top_p, opts.min_p,
-                    ze_seed, static_cast<uint64_t>(pos));
+                impl_->launch_exp_race_one(w, opts, inv_temp, ze_seed, static_cast<uint64_t>(pos));
                 next_tok = impl_->read_argmax_one();
             } else {
                 next_tok = impl_->next_token(0, opts, rng);
             }
         }
+        width_policy.note_single();
         ++pos;
         tok = next_tok;
         generated.push_back(tok);
@@ -10620,6 +10779,7 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
             } else if (sp.has_draft()) {
                 W = SuffixDrafter::adaptive_width(1 + sp.draft_len, std::min(max_allowed_width, 16));
             }
+            if (impl_->flags.suffix_adapt && W > 16) W = width_policy.pick(W, sp.draft_len);
             if (W < 2) {
                 impl_->suffix.tick_dflash_round();
                 if (!emit_one_width1(/*capture_taps=*/false)) break;
@@ -10661,6 +10821,7 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
             }
 
             stats.suffix_accepted += accepted;
+            width_policy.note_round(W, accepted);
             const int commit_n = accepted + 1;
             pos += commit_n;
 

@@ -5621,6 +5621,108 @@ __device__ __forceinline__ double ze_exp_race_u(uint64_t seed, uint64_t abs_pos,
     return static_cast<double>(mant) * (1.0 / static_cast<double>(1ULL << 53));
 }
 
+// Draws from the sorted Top-K list in s_wtop[0]: min_p / top_p cut, then the exponential race. Writes out_ids[row].
+// Shared by the one-block kernel and the split kernel below, so both pick exactly the same token.
+__device__ __forceinline__ void exp_race_draw_top64(
+    DraftCand s_wtop[8][64], float* s_prob, int& s_nkeep, float& s_res,
+    int* s_best_val, double* s_best_sc, int32_t* s_best_id,
+    const int32_t* __restrict__ draft_ids, int32_t* __restrict__ out_ids, int32_t* __restrict__ out_accept,
+    int row, bool has_draft, int vocab, float inv_temp, int top_k, float top_p, float min_p,
+    uint64_t seed, uint64_t pos0) {
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    if (tid == 0) {
+        const float row_max = s_wtop[0][0].score;
+        if (isnan(row_max) || row_max <= -INFINITY) {
+            s_nkeep = 0;
+            s_res = -INFINITY;
+        } else {
+            const float min_cut = (min_p > 0.0f) ? (row_max + logf(min_p) / inv_temp) : -INFINITY;
+            int n_keep = 0;
+            ExactWeightSum z = exact_weight_zero();
+#pragma unroll 1
+            for (int j = 0; j < top_k; ++j) {
+                const DraftCand c = s_wtop[0][j];
+                if (c.id < 0 || c.id >= vocab || isnan(c.score)) break;
+                if (j > 0 && c.score < min_cut) break;
+                const float pw = safe_logit_weight_f(c.score, row_max, inv_temp);
+                s_prob[j] = pw;
+                exact_weight_add_f(z, pw);
+                ++n_keep;
+            }
+            if (top_p < 1.0f && exact_weight_nonzero(z) && n_keep > 1) {
+                ExactWeightSum cum = exact_weight_zero();
+                int keep_p = 0;
+#pragma unroll 1
+                for (int j = 0; j < n_keep; ++j) {
+                    exact_weight_add_f(cum, s_prob[j]);
+                    keep_p = j + 1;
+                    if (exact_weight_ge_top_p(cum, z, top_p)) break;
+                }
+                n_keep = keep_p;
+            }
+            s_nkeep = n_keep;
+            s_res = row_max;
+        }
+    }
+    __syncthreads();
+
+    const int n_keep = s_nkeep;
+    if (n_keep <= 0) {
+        if (tid == 0) {
+            out_ids[row] = 0;
+            if (out_accept) out_accept[row] = (has_draft && draft_ids[row + 1] == 0) ? 1 : 0;
+        }
+        return;
+    }
+    const uint64_t abs_pos = pos0 + static_cast<uint64_t>(row);
+    const double inv_td = static_cast<double>(inv_temp);
+    int bval = 0;
+    double best_sc = -INFINITY;
+    int32_t best_id = s_wtop[0][0].id;
+    if (tid < n_keep) {
+        const DraftCand c = s_wtop[0][tid];
+        const double p_unnorm = safe_logit_weight_d(c.score, s_res, inv_td);
+        if (p_unnorm > 0.0) {
+            const double u = ze_exp_race_u(seed, abs_pos, static_cast<uint32_t>(c.id));
+            bval = 1;
+            best_sc = log(u) / p_unnorm;
+            best_id = c.id;
+        }
+    }
+#pragma unroll
+    for (int d = 16; d > 0; d >>= 1) {
+        const int o_val = __shfl_xor_sync(0xffffffffu, bval, d);
+        const double o_sc = __shfl_xor_sync(0xffffffffu, best_sc, d);
+        const int32_t o_id = __shfl_xor_sync(0xffffffffu, best_id, d);
+        if (o_val && (!bval || o_sc > best_sc || (o_sc == best_sc && o_id < best_id))) {
+            bval = o_val;
+            best_sc = o_sc;
+            best_id = o_id;
+        }
+    }
+    if (lane == 0 && warp < 2) {
+        s_best_val[warp] = bval;
+        s_best_sc[warp] = best_sc;
+        s_best_id[warp] = best_id;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        int g_val = s_best_val[0];
+        double g_sc = s_best_sc[0];
+        int32_t g_id = g_val ? s_best_id[0] : s_wtop[0][0].id;
+        if (n_keep > 32 && s_best_val[1] &&
+            (!g_val || s_best_sc[1] > g_sc || (s_best_sc[1] == g_sc && s_best_id[1] < g_id))) {
+            g_val = s_best_val[1];
+            g_sc = s_best_sc[1];
+            g_id = s_best_id[1];
+        }
+        out_ids[row] = g_id;
+        if (out_accept) {
+            out_accept[row] = (has_draft && g_id == draft_ids[row + 1]) ? 1 : 0;
+        }
+    }
+}
+
 __global__ void k_verify_exp_race(
     const float* __restrict__ logits,       // [count, vocab]
     const int32_t* __restrict__ draft_ids,  // [count] or nullptr
@@ -5645,97 +5747,9 @@ __global__ void k_verify_exp_race(
 
     if (top_k > 0 && top_k <= 64 && top_k < vocab) {
         block_extract_top64(lr, vocab, top_k, s_wtop);
-        if (tid == 0) {
-            const float row_max = s_wtop[0][0].score;
-            if (isnan(row_max) || row_max <= -INFINITY) {
-                s_nkeep = 0;
-                s_res = -INFINITY;
-            } else {
-                const float min_cut = (min_p > 0.0f) ? (row_max + logf(min_p) / inv_temp) : -INFINITY;
-                int n_keep = 0;
-                ExactWeightSum z = exact_weight_zero();
-#pragma unroll 1
-                for (int j = 0; j < top_k; ++j) {
-                    const DraftCand c = s_wtop[0][j];
-                    if (c.id < 0 || c.id >= vocab || isnan(c.score)) break;
-                    if (j > 0 && c.score < min_cut) break;
-                    const float pw = safe_logit_weight_f(c.score, row_max, inv_temp);
-                    s_prob[j] = pw;
-                    exact_weight_add_f(z, pw);
-                    ++n_keep;
-                }
-                if (top_p < 1.0f && exact_weight_nonzero(z) && n_keep > 1) {
-                    ExactWeightSum cum = exact_weight_zero();
-                    int keep_p = 0;
-#pragma unroll 1
-                    for (int j = 0; j < n_keep; ++j) {
-                        exact_weight_add_f(cum, s_prob[j]);
-                        keep_p = j + 1;
-                        if (exact_weight_ge_top_p(cum, z, top_p)) break;
-                    }
-                    n_keep = keep_p;
-                }
-                s_nkeep = n_keep;
-                s_res = row_max;
-            }
-        }
-        __syncthreads();
-
-        const int n_keep = s_nkeep;
-        if (n_keep <= 0) {
-            if (tid == 0) {
-                out_ids[row] = 0;
-                if (out_accept) out_accept[row] = (has_draft && draft_ids[row + 1] == 0) ? 1 : 0;
-            }
-            return;
-        }
-        const uint64_t abs_pos = pos0 + static_cast<uint64_t>(row);
-        const double inv_td = static_cast<double>(inv_temp);
-        int bval = 0;
-        double best_sc = -INFINITY;
-        int32_t best_id = s_wtop[0][0].id;
-        if (tid < n_keep) {
-            const DraftCand c = s_wtop[0][tid];
-            const double p_unnorm = safe_logit_weight_d(c.score, s_res, inv_td);
-            if (p_unnorm > 0.0) {
-                const double u = ze_exp_race_u(seed, abs_pos, static_cast<uint32_t>(c.id));
-                bval = 1;
-                best_sc = log(u) / p_unnorm;
-                best_id = c.id;
-            }
-        }
-#pragma unroll
-        for (int d = 16; d > 0; d >>= 1) {
-            const int o_val = __shfl_xor_sync(0xffffffffu, bval, d);
-            const double o_sc = __shfl_xor_sync(0xffffffffu, best_sc, d);
-            const int32_t o_id = __shfl_xor_sync(0xffffffffu, best_id, d);
-            if (o_val && (!bval || o_sc > best_sc || (o_sc == best_sc && o_id < best_id))) {
-                bval = o_val;
-                best_sc = o_sc;
-                best_id = o_id;
-            }
-        }
-        if (lane == 0 && warp < 2) {
-            s_best_val[warp] = bval;
-            s_best_sc[warp] = best_sc;
-            s_best_id[warp] = best_id;
-        }
-        __syncthreads();
-        if (tid == 0) {
-            int g_val = s_best_val[0];
-            double g_sc = s_best_sc[0];
-            int32_t g_id = g_val ? s_best_id[0] : s_wtop[0][0].id;
-            if (n_keep > 32 && s_best_val[1] &&
-                (!g_val || s_best_sc[1] > g_sc || (s_best_sc[1] == g_sc && s_best_id[1] < g_id))) {
-                g_val = s_best_val[1];
-                g_sc = s_best_sc[1];
-                g_id = s_best_id[1];
-            }
-            out_ids[row] = g_id;
-            if (out_accept) {
-                out_accept[row] = (has_draft && g_id == draft_ids[row + 1]) ? 1 : 0;
-            }
-        }
+        exp_race_draw_top64(s_wtop, s_prob, s_nkeep, s_res, s_best_val, s_best_sc, s_best_id,
+                            draft_ids, out_ids, out_accept, row, has_draft, vocab, inv_temp, top_k, top_p, min_p,
+                            seed, pos0);
         return;
     }
 
@@ -5959,6 +5973,71 @@ __global__ void k_verify_exp_race(
             out_accept[row] = (has_draft && g_id == draft_ids[row + 1]) ? 1 : 0;
         }
     }
+}
+
+// Split variant for one row (GLIMMER_SPLIT_SAMPLER): stage 1 extracts the Top-K of each vocabulary slice in its own block,
+// stage 2 merges the sorted lists and draws. (score, id) is a total order, so the merged list equals the one-block list.
+// Stage 1 grid: (splits), block 256. Stage 2 grid: (1), block 256. Needs vocab % 4 == 0 and 1 <= top_k <= 64.
+__global__ void k_exp_race_split_s1(const float* __restrict__ logits, DraftCand* __restrict__ part,
+                                    int vocab, int top_k, int splits) {
+    __shared__ DraftCand s_wtop[8][64];
+    const int sp = blockIdx.x, tid = threadIdx.x;
+    const int v4 = vocab >> 2;
+    const int c4 = (v4 + splits - 1) / splits;
+    const int first = min(v4, sp * c4) * 4;
+    const int count = min(v4, (sp + 1) * c4) * 4 - first;
+    block_extract_top64(logits + first, count, top_k, s_wtop);
+    if (tid < 64) {
+        DraftCand c = s_wtop[0][tid];
+        if (c.id != 0x7fffffff) c.id += first;
+        part[sp * 64 + tid] = c;
+    }
+}
+
+__global__ void k_exp_race_split_s2(const DraftCand* __restrict__ part, int32_t* __restrict__ out_ids,
+                                    int vocab, float inv_temp, int top_k, float top_p, float min_p,
+                                    uint64_t seed, uint64_t pos0, int splits) {
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    __shared__ float s_res;
+    __shared__ double s_best_sc[8];
+    __shared__ int32_t s_best_id[8];
+    __shared__ int s_best_val[8];
+    __shared__ DraftCand s_wtop[8][64];
+    __shared__ float s_prob[64];
+    __shared__ int s_nkeep;
+
+    s_wtop[warp][lane] = part[warp * 64 + lane];
+    s_wtop[warp][lane + 32] = part[warp * 64 + 32 + lane];
+    __syncwarp();
+    float thresh = s_wtop[warp][top_k - 1].score;
+    int last_id = s_wtop[warp][top_k - 1].id;
+#pragma unroll 1
+    for (int l = warp + 8; l < splits; l += 8) {
+        const DraftCand a0 = part[l * 64 + lane];
+        const DraftCand a1 = part[l * 64 + 32 + lane];
+#pragma unroll 1
+        for (int j = 0; j < top_k; ++j) {
+            const float cv = __shfl_sync(0xffffffffu, j < 32 ? a0.score : a1.score, j & 31);
+            const int cid = __shfl_sync(0xffffffffu, j < 32 ? a0.id : a1.id, j & 31);
+            if (cv < thresh || (cv == thresh && cid >= last_id)) break;
+            warp_insert_top64(s_wtop[warp], top_k, cv, cid, thresh, last_id);
+        }
+    }
+    __syncthreads();
+    if (warp == 0) {
+#pragma unroll 1
+        for (int w = 1; w < 8; ++w) {
+#pragma unroll 1
+            for (int j = 0; j < top_k; ++j) {
+                const DraftCand c = s_wtop[w][j];
+                if (c.score < thresh || (c.score == thresh && c.id >= last_id)) break;
+                warp_insert_top64(s_wtop[0], top_k, c.score, c.id, thresh, last_id);
+            }
+        }
+    }
+    __syncthreads();
+    exp_race_draw_top64(s_wtop, s_prob, s_nkeep, s_res, s_best_val, s_best_sc, s_best_id,
+                        nullptr, out_ids, nullptr, 0, false, vocab, inv_temp, top_k, top_p, min_p, seed, pos0);
 }
 
 // Single-launch 15-position fused selector (replaces k_dflash_pairs + k_dflash_choose).
