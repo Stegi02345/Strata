@@ -24944,6 +24944,7 @@ int main(int argc, char** argv) {
         // read the expert cache - so a slot whose expert was marked non-resident here may be overwritten right away;
         // and the job thread never touches host_res or drive.d.usage (it works on the snapshots a_usage / a_res).
         // Anything that gives a slot to something else (kvg_ensure's quiesce, a prompt's lend) calls adapt_quiesce first.
+        // (`out` < 0: the slot is empty, STRATA_REFILL_LATE)
         struct ASwap { int32_t layer, in, out, slot; int home; int64_t j; bool exchange; const uint8_t* from; };
         struct AHome { strata::core::ExpertCache* cache; cudaStream_t stream; cudaEvent_t ev; int dev; bool used; };
         enum class AState { Idle, Pick, CopyBack, SwapIn, RamFence, Commit };
@@ -24990,6 +24991,18 @@ int main(int argc, char** argv) {
                                      "shows the swaps hold the windows up (--adapt-async 0 or STRATA_ADAPT_ASYNC=0: never)\n");
             }
         }
+        // STRATA_REFILL_LATE=1 (opt-in; the arena mode of this tier on one GPU): the cache slots a prompt borrowed are not refilled before its first
+        // window.  Their experts stay marked missing (the CPU computes them, as while the slots were lent) and come back
+        // between the windows, the most routed first, STRATA_REFILL_LATE_BATCH (default 64) per step; no swap starts
+        // meanwhile.  Whatever drains the tier (a request's start, a K/V growth, a new loan) brings the rest back at once.
+        const bool rl_on = a_arena && o.adapt_async && !ahomes.empty() && stages.empty() && !multi_gpu && !peer.valid() && !pipe &&
+                           o.batch == 0 && a_env("STRATA_REFILL_LATE", 0) != 0;
+        const size_t rl_batch = (size_t) std::clamp(a_env("STRATA_REFILL_LATE_BATCH", 64), 1, 1024);
+        std::vector<std::pair<int32_t, int32_t>> rl_q;   // (layer * n_expert + expert, slot), the next one last
+        bool rl_round = false;                           // the round in flight refills, it does not swap
+        if (rl_on)
+            std::fprintf(stderr, "strata serve: STRATA_REFILL_LATE=1: a prompt's borrowed slots are refilled between the first windows "
+                                 "(%zu per step)\n", rl_batch);
         strata::core::AdaptAsyncSelf asw;   // the session's choice between the two tiers (adapt_async_default.hpp)
         if (a_self && !ahomes.empty()) asw.arm();
         // the pipelined loop's side (see above): whether stage `st` has no window in flight; per home, the copies back
@@ -25216,6 +25229,22 @@ int main(int argc, char** argv) {
                         drive.d.res_dirty = false;
                         drive.d.res_dirty_idx.clear();
                     }
+                    if (!rl_q.empty()) {   // STRATA_REFILL_LATE: the next slots of the last prompt's loan (empty: no expert to evict)
+                        aswaps.clear();
+                        for (size_t n = drain ? rl_q.size() : rl_batch; n > 0 && !rl_q.empty(); --n) {
+                            const auto [i, slot] = rl_q.back();
+                            rl_q.pop_back();
+                            aswaps.push_back({(int32_t) (i / g.n_expert), (int32_t) (i % g.n_expert), -1, slot, 0,
+                                              (int64_t) aswaps.size(), false, nullptr});
+                        }
+                        for (AHome& h : ahomes) h.used = false;
+                        rl_round = true;
+                        a_rng.clear();
+                        a_post();
+                        astate = AState::SwapIn;
+                        if (!drain) return true;
+                        continue;
+                    }
                     if (drain || tier_rests() || a_win - a_last < (int64_t) o.adapt_every) return true;
                     a_last = a_win;
                     ++a_rounds;
@@ -25300,7 +25329,7 @@ int main(int argc, char** argv) {
                     }
                     if (pl) a_res_dirty = true;
                     else a_table(drain, true);
-                    a_swapped += (int64_t) (a_rng.landed_end(pl, aswaps.size()) - a_rng.landed_begin(pl));
+                    if (!rl_round) a_swapped += (int64_t) (a_rng.landed_end(pl, aswaps.size()) - a_rng.landed_begin(pl));
                     if (!pl && a_rng.more(aswaps.size())) {   // the arena's cap: the next batch goes now
                         for (AHome& h : ahomes) h.used = false;
                         a_post();
@@ -25333,7 +25362,7 @@ int main(int argc, char** argv) {
                     if (!a_ready(drain)) return true;
                     if (a_err.load()) return false;
                     if (!a_arena) src.commit_flip();
-                    a_ms += std::chrono::duration<double, std::milli>(Clock::now() - a_t0).count();
+                    if (!std::exchange(rl_round, false)) a_ms += std::chrono::duration<double, std::milli>(Clock::now() - a_t0).count();
                     aswaps.clear();
                     astate = AState::Idle;
                     continue;   // a round due now starts at this same boundary
@@ -25392,6 +25421,7 @@ int main(int argc, char** argv) {
             for (const auto& p : pending) resident[(size_t) p.first] = 1;
             if (astate == AState::SwapIn)   // --adapt-async: the same for a round past its step 2
                 for (const ASwap& w : aswaps) resident[(size_t) w.layer * g.n_expert + w.in] = 1;
+            for (const auto& [i, slot] : rl_q) { (void) slot; resident[(size_t) i] = 1; }   // STRATA_REFILL_LATE: on their way back
             std::string e;
             const auto ranked = strata::core::rank_learned_profile(g.n_layers, g.n_expert, resident, heat,
                                                                    profile_loaded);
@@ -31388,6 +31418,11 @@ int main(int argc, char** argv) {
         for (;;) {
             line_drain_ms = 0.0;
             strata::core::manifest::instance().flush_if_dirty("request");   // STRATA_MANIFEST: what the last request added (a no-op when off)
+            // STRATA_REFILL_LATE: what a short answer left of the last prompt's loan comes back now, not in the next request's time
+            if (rl_on && (!rl_q.empty() || rl_round) && !adapt_tick(true)) {
+                std::printf("ERR an adaptive refill failed\n");
+                return 1;
+            }
             // Between requests (nothing in flight): the park pools' upkeep, which the park and the prompt read leave alone
             if (!batch_on() && !(piped && pipe_inflight()) && !strata::core::progress().busy.load()) {
                 pool_topup();
@@ -35253,6 +35288,41 @@ int main(int argc, char** argv) {
                 }
                 return true;
             };
+            // STRATA_REFILL_LATE=1: the loan goes back without its copies - the slots the prompt did not write are resident again at
+            // once, the others are handed to the asynchronous tier, which refills them between the windows (rl_q, adapt_tick)
+            auto refill_late = [&](std::string& e) -> bool {
+                if (!rl_on || !ajob || admit_slot >= 0 || pf_parts.size() != 1 || pf_parts[0].cache != &xcache ||
+                    pf_parts[0].sp == nullptr || pf_parts[0].first_now < 0 || pf_parts[0].lent.empty() || !pending.empty() ||
+                    astate != AState::Idle || !rl_q.empty())
+                    return refill(e);
+                PfPart& p = pf_parts[0];
+                const strata::core::OnDevice on(p.dev);
+                if (!p.sp->idle(e) || !p.cache->scrub_loan_boundary(p.first_now, e) || !p.cache->sync_queued(e)) return false;
+                const uint8_t* const base_ptr = p.cache->device_slot(p.first_now);
+                size_t n_same = 0;
+                for (const auto& [i, slot] : p.lent) {
+                    const uint64_t lo = (uint64_t) (p.cache->device_slot(slot) - base_ptr);
+                    if (slot > p.first_now && !p.sp->borrow_slot_touched(lo, lo + (uint64_t) p.cache->slot_capacity(slot))) {
+                        host_res[(size_t) i] = slot;
+                        ++n_same;
+                    } else {
+                        rl_q.emplace_back(i, slot);
+                    }
+                }
+                if (!drive.d.usage.empty())
+                    std::stable_sort(rl_q.begin(), rl_q.end(), [&](const auto& a, const auto& b) {
+                        return drive.d.usage[(size_t) a.first] < drive.d.usage[(size_t) b.first];
+                    });
+                if (trace) {
+                    std::fprintf(stderr, "strata trace: late refill: %zu slots between the windows, %zu untouched\n", rl_q.size(), n_same);
+                    std::fflush(stderr);
+                }
+                p.sp->reset_borrow_tracking();
+                p.lent.clear();
+                p.lent_chunk = 0;
+                if (n_same > 0) res_upload();
+                return true;
+            };
             // lend the slots `tokens` batched prompt tokens need: the prompt path's buffers for min(chunk, tokens
             // rounded up to 256), laid out in the last of the slots it may borrow - per participant, out of that
             // participant's own cache, and marking only that participant's own layers
@@ -35288,6 +35358,7 @@ int main(int argc, char** argv) {
                 seg_lend = 0;
                 itl_lent_capped = false;
                 if (pf_parts.empty()) return true;                     // its own buffers: nothing to lend
+                if (!rl_q.empty() || rl_round) adapt_quiesce();        // STRATA_REFILL_LATE: the loan before lands first
                 if (!pending.empty()) adapt_quiesce();                 // zero-stall safety: never lend slots while async promo copies are in flight
                 const auto t_ln = Clock::now();
                 // what this segment needs, capped by the configured chunk: a request lends only what its own
@@ -37533,7 +37604,7 @@ int main(int argc, char** argv) {
                 const bool sb_needs_part = strata::prefill::suffix_batch_enabled() && !co_set.empty() && !co_suffix_done &&
                                            admit_slot >= 0 && req_imgs.empty() && !(co_lcp_cut > 0 && to <= co_lcp_cut);
                 const bool win = !sb_needs_part && windows_ok(at, to);
-                if (win && !refill(err)) {
+                if (win && !refill_late(err)) {
                     exit_if_gpu_fatal(err);
                     std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
                     std::fflush(stdout);
@@ -37777,7 +37848,7 @@ int main(int argc, char** argv) {
                 }
                 co_set.clear();
             }
-            if (!refill(err)) {
+            if (!refill_late(err)) {
                 std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
                 return 1;
             }
