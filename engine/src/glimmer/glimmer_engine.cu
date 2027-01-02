@@ -8016,6 +8016,25 @@ struct GlimmerEngine::Impl {
         return std::vector<int32_t>(h_out_ids.get(), h_out_ids.get() + count);
     }
 
+    // Samples one token from logits row 0 into argmax_ids[0].
+    void launch_exp_race_one(DeviceWorkspace& w, const SampleOptions& opts, float inv_temp,
+                             uint64_t ze_seed, uint64_t abs_pos) {
+        const int vocab = model.cfg.vocab_size;
+        constexpr int kSplits = 32; // 32 * 64 candidates fit into topk_part
+        if (flags.split_sampler && w.topk_part != nullptr && (vocab & 3) == 0 &&
+            opts.top_k > 0 && opts.top_k <= 64 && opts.top_k < vocab) {
+            kernels::k_exp_race_split_s1<<<kSplits, 256, 0, w.stream>>>(
+                w.logits, w.topk_part, vocab, opts.top_k, kSplits);
+            kernels::k_exp_race_split_s2<<<1, 256, 0, w.stream>>>(
+                w.topk_part, w.argmax_ids, vocab, inv_temp, opts.top_k, opts.top_p, opts.min_p,
+                ze_seed, abs_pos, kSplits);
+            return;
+        }
+        kernels::k_verify_exp_race<<<1, 256, 0, w.stream>>>(
+            w.logits, nullptr, w.argmax_ids, nullptr,
+            vocab, inv_temp, opts.top_k, opts.top_p, opts.min_p, ze_seed, abs_pos);
+    }
+
     std::vector<int32_t> verify_tokens_ze(int count, const int32_t* h_draft_ids,
                                           const SampleOptions& opts, uint64_t ze_seed,
                                           uint64_t abs_pos0, int& out_accepted) {
@@ -10340,10 +10359,7 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
             auto& w = impl_->ws[td];
             GLIMMER_CUDA_CHECK(cudaSetDevice(td));
             const float inv_temp = 1.0f / std::max(1e-5f, opts.temperature);
-            kernels::k_verify_exp_race<<<1, 256, 0, w.stream>>>(
-                w.logits, nullptr, w.argmax_ids, nullptr,
-                cfg.vocab_size, inv_temp, opts.top_k, opts.top_p, opts.min_p,
-                ze_seed, static_cast<uint64_t>(pos - 1));
+            impl_->launch_exp_race_one(w, opts, inv_temp, ze_seed, static_cast<uint64_t>(pos - 1));
             tok = impl_->read_argmax_one();
         } else {
             tok = impl_->next_token(0, opts, rng);
@@ -10436,10 +10452,7 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
                 auto& w = impl_->ws[td];
                 GLIMMER_CUDA_CHECK(cudaSetDevice(td));
                 const float inv_temp = 1.0f / std::max(1e-5f, opts.temperature);
-                kernels::k_verify_exp_race<<<1, 256, 0, w.stream>>>(
-                    w.logits, nullptr, w.argmax_ids, nullptr,
-                    cfg.vocab_size, inv_temp, opts.top_k, opts.top_p, opts.min_p,
-                    ze_seed, static_cast<uint64_t>(pos));
+                impl_->launch_exp_race_one(w, opts, inv_temp, ze_seed, static_cast<uint64_t>(pos));
                 next_tok = impl_->read_argmax_one();
             } else {
                 next_tok = impl_->next_token(0, opts, rng);

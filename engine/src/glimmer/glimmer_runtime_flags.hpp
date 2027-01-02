@@ -294,6 +294,7 @@ struct GlimmerRuntimeFlags {
     int kvq_tc_split_override = -1;       // GLIMMER_KVQ_TC_SPLIT (-1=auto, 0=off, 1=on)
     bool sm86_int8_prefill = false;       // GLIMMER_SM86_INT8_PREFILL
     bool sm86_fp16_ffn = false;           // GLIMMER_SM86_FP16_FFN (sm_86 prefill: keep FFN gate/up activations in scaled FP16, smaller arenas)
+    bool split_sampler = false;           // GLIMMER_SPLIT_SAMPLER (top-k sampling of one row on several blocks, same tokens)
     bool suffix_adapt = false;            // GLIMMER_SUFFIX_ADAPT (pick the 16/32/64 verify width from recent accepted run lengths)
     bool batch_sync_consolidate = false;  // GLIMMER_BATCH_SYNC_CONSOLIDATE
     bool vision_gpu_fast = false;         // GLIMMER_VISION_GPU_FAST
@@ -438,6 +439,7 @@ struct GlimmerRuntimeFlags {
         f.kvq_tc_split = (f.kvq_tc_split_override == 1);
         f.sm86_int8_prefill = parse_env_bool(lookup("GLIMMER_SM86_INT8_PREFILL"), false);
         f.sm86_fp16_ffn = parse_env_bool(lookup("GLIMMER_SM86_FP16_FFN"), false);
+        f.split_sampler = parse_env_bool(lookup("GLIMMER_SPLIT_SAMPLER"), false);
         f.suffix_adapt = parse_env_bool(lookup("GLIMMER_SUFFIX_ADAPT"), false);
         f.batch_sync_consolidate = parse_env_bool(lookup("GLIMMER_BATCH_SYNC_CONSOLIDATE"), false);
         f.vision_gpu_fast = parse_env_bool(lookup("GLIMMER_VISION_GPU_FAST"), false);
