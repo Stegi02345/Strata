@@ -766,6 +766,18 @@ struct Engine {
         }
         if (exp86_ok[(size_t)slot]) ncx::set_experts_sm86(h_tab_meta[(size_t)slot * NEXP].c1, h_tab_meta[(size_t)slot * NEXP].c2);
     }
+    // NCX_EXP_SH (1, 0 = off): the routed experts that are on the card wait for the mixer and run in one launch with the shared expert of the layer. 2 = in turn with NCX_AB
+    const int exp_sh_on = std::getenv("NCX_EXP_SH") ? std::atoi(std::getenv("NCX_EXP_SH")) : 1;
+    bool exp_sh = false;  // this layer
+    bool exp_sh_launch(const Layer& l, bool ask) {
+        const QLin &a = l.sh_w1, &b = l.sh_w2;
+        const ncx::ExpDesc& m = h_tab_meta[(size_t)l.moe_slot * NEXP];
+        if (!a.is_iq() || !b.is_iq() || a.N != 4096 || a.K != 3072 || b.N != 3072 || b.K != 4096 || (((size_t)a.raw | (size_t)b.raw) & 7)) return false;
+        return ncx::launch_experts_shared_sm86(m.c1, m.c2, d_tab_all + (size_t)l.moe_slot * NEXP, d_topk_ids, TOPK, TOPK, CLAMP, xs, a.code, a.raw, b.code, b.raw, d_ffn_in, ask ? nullptr : d_shared_out, st);
+    }
+    bool exp_sh_ok(const Layer& l, int T) {
+        return exp_sh_on && (exp_sh_on != 2 || ab_use) && T == 1 && !par_on && opt(8388608) && opt(512) && pack.is_gguf && !exp86_ok.empty() && exp86_ok[(size_t)l.moe_slot] && exp_sh_launch(l, true);
+    }
     void tab_build_layer(int slot) {
         for (int e = 0; e < NEXP; ++e) {
             const size_t g = (size_t)slot * NEXP + e;
@@ -6452,7 +6464,8 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         if (hip_kick && phase == 1) (void)cudaStreamQuery(st);
 #endif
         tl_card(l.moe_slot, 1);
-        if (pp.early) {  // the experts that are in the pool right now run straight away, from the device-side table; the pairs of absent experts are skipped by the kernels
+        exp_sh = pp.early && phase == 1 && exp_sh_ok(l, T);
+        if (pp.early && !exp_sh) {  // the experts that are in the pool right now run straight away, from the device-side table; the pairs of absent experts are skipped by the kernels
 #if defined(STRATA_USE_HIP)
             if (pack.is_gguf) {
                 const auto& dm = h_tab_meta[(size_t)l.moe_slot * NEXP];
@@ -8081,7 +8094,10 @@ void Engine::forward(const int* ids, int T) {
             if (!ffn_in_ready) nc_wide_read_rmsnorm(d_streams, l.f_read, l.ffn_norm, d_ffn_in, T, H, R, EPS, st, pack.is_gguf, nullptr);
             const bool late_write = defer_pool || peer || use_wstep;  // the routed output is produced after the shared expert (or deferred via wide_step)
             if (T == 1) kt(3);
-            const bool sh86 = late_write && !(dbgp & 8) && shared_sm86(l, T);
+            const bool joint = exp_sh;
+            exp_sh = false;
+            if (joint && !exp_sh_launch(l, false)) { std::fprintf(stderr, "[ncx] experts + shared expert: internal error\n"); std::exit(7); }
+            const bool sh86 = joint || (late_write && !(dbgp & 8) && shared_sm86(l, T));
             if (T == 1) kt(4);
             if (!(dbgp & 8) && !sh86) qlin(l.sh_w1, d_ffn_in, T, d_shared_inter);
             if (sub_cb) { sub_cb("ffn_in", d_ffn_in, (size_t)T * H * 2); sub_cb("shared_inter", d_shared_inter, (size_t)T * IDIM * 2); }

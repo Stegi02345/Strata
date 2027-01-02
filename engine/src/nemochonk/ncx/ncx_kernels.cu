@@ -1478,7 +1478,12 @@ void launch_slice_out_h_f32(const __half* c, int M, int nn, int N, int n0, float
 #include "ncx_exp_sm86.cuh"  // Ampere: routed experts, w1 + w2 in one launch (decode, one row)
 #if defined(STRATA_USE_HIP)
 namespace iqexp { bool launch_single_sm86(const ExpDesc*, const int*, const int*, int, int, float, ExpertScratch&, int, cudaStream_t) { return false; } }
+bool launch_experts_shared_sm86(int, int, const ExpDesc*, const int*, int, int, float, const ExpertScratch&, int, const uint8_t*, int, const uint8_t*, const __nv_bfloat16*, __nv_bfloat16*, cudaStream_t) { return false; }
 #else
+bool launch_experts_shared_sm86(int c1, int c2, const ExpDesc* tab, const int* d_ids, int np, int K10, float cs, const ExpertScratch& sc, int s1, const uint8_t* r1, int s2, const uint8_t* r2,
+                                const __nv_bfloat16* x, __nv_bfloat16* y, cudaStream_t st) {
+    return exp86::launch_sh(c1, c2, tab, d_ids, np, K10, cs, sc.z, sc.aq, sc.y, exp86::Shared{r1, r2, x, y, s1, s2}, st);
+}
 bool launch_gate_expert_sm86(int c1, int c2, int K10, float cs, const ExpertScratch& sc, const void* gate, uint32_t gseq, long long limit, void* late, const void* hd, cudaStream_t st) {
     return exp86::launch_gate(c1, c2, K10, cs, sc.z, sc.aq, sc.y, gate, gseq, limit, late, hd, st);
 }

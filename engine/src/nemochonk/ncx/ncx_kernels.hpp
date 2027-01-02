@@ -43,6 +43,9 @@ void set_bw_experts(bool on);  // sp-pp-bw: sm_120 block-scaled MXFP4 MMA expert
 // holds the stream until *gate == gseq, then runs the expert described at hd (ExpDesc, pair index; base 0 = none)
 bool launch_gate_expert_sm86(int c1, int c2, int K10, float cs, const ExpertScratch& sc, const void* gate, uint32_t gseq, long long limit, void* late, const void* hd, cudaStream_t st);
 void launch_route_mix_dyn_sm86(const float* y, const float* wts, const float* cpu_rows, const int* cpu_idx, const void* n, const __nv_bfloat16* norm_w, __nv_bfloat16* out, float eps, cudaStream_t st);
+// routed experts + shared expert of one decode row in one launch. false: not possible (formats, card, first launch of the stream); y = nullptr only asks
+bool launch_experts_shared_sm86(int c1, int c2, const ExpDesc* tab, const int* d_ids, int np, int K10, float cs, const ExpertScratch& sc, int s1, const uint8_t* r1, int s2, const uint8_t* r2,
+                                const __nv_bfloat16* x, __nv_bfloat16* y, cudaStream_t st);
 void set_experts_sm86(int c1, int c2);  // after set_expert_rows, one decode row on the Ampere class: codecs of ALL experts in the table of the next launch_expert_pairs
 void set_expert_rows(int t);  // rows of the forward call about to launch experts (grouped TF32 path: only chunks of >= 32 rows)
 void launch_expert_prep(const __nv_bfloat16* z, int T, ExpertScratch& sc, cudaStream_t st);
