@@ -4376,6 +4376,44 @@ bool peer_on(const Options& o) {
     return o.peer_device >= 1 || (o.peer_device == 0 && v != nullptr && std::atoi(v) > 0);
 }
 
+/// STRATA_LOOP_SHARE: Agnes 3.1 Flash runs its layers 16-19 three times (16-19, 20-23, 24-27) over the same experts.  Per layer,
+/// the layer that owns its experts (its own number outside the repeats).  Empty, with the reason in `why`, for another model and
+/// where two passes store their experts differently: the experts of the 48 layers come in several sizes, and a place made for one
+/// layer is good for another only when the two agree in all of the format.
+std::vector<int32_t> loop_share_owners(const strata::core::ModelGeometry& g, const strata::kernels::cpu::ExpertLayout& lay, std::string& why) {
+    constexpr int64_t kFirst = 16, kLayers = 4, kPasses = 3;
+    std::vector<int32_t> owners;
+    if (std::string(strata::core::kGeometryName) != "agnes31" || g.n_layers != 48 || g.n_expert != 256) {
+        why = "this build or model is not Agnes 3.1 Flash (48 layers, 256 experts)";
+        return owners;
+    }
+    if (!lay.native || lay.fmt.size() != (size_t) g.n_layers) {
+        why = "it needs a native pack";
+        return owners;
+    }
+#if defined(STRATA_HAVE_Q4S)
+    if (lay.sk) {
+        why = "not with a pack whose experts have their own sizes";
+        return owners;
+    }
+#endif
+    for (int64_t l = 0; l < g.n_layers; ++l) {
+        const int64_t c = l >= kFirst && l < kFirst + kPasses * kLayers ? kFirst + (l - kFirst) % kLayers : l;
+        const strata::kernels::cpu::NativeFmt& a = lay.fmt[(size_t) l];
+        const strata::kernels::cpu::NativeFmt& b = lay.fmt[(size_t) c];
+        if (c != l && (lay.blob_bytes(l) != lay.blob_bytes(c) || a.bytes != b.bytes || a.gu_type != b.gu_type || a.d_type != b.d_type ||
+                       a.gu_act != b.gu_act || a.d_act != b.d_act || a.n_embd != b.n_embd || a.n_ff != b.n_ff || a.gu_row != b.gu_row ||
+                       a.d_row != b.d_row || a.up_off != b.up_off || a.down_off != b.down_off || a.act_bytes != b.act_bytes ||
+                       a.h_bytes != b.h_bytes || a.tail_off != b.tail_off || a.had_block != 0 || b.had_block != 0)) {
+            why = "layers " + std::to_string(l) + " and " + std::to_string(c) + " store their experts differently";
+            owners.clear();
+            return owners;
+        }
+        owners.push_back((int32_t) c);
+    }
+    return owners;
+}
+
 /// With STRATA_EXPERT_NIBBLE=1, why this start cannot have 4-bit slots (empty: nothing here stops it): what the build,
 /// the GPUs, the environment and the options decide, before anything is allocated.  The full residency, the loans and
 /// the prompt chunk are checked where they are known.
@@ -7624,9 +7662,11 @@ int main(int argc, char** argv) {
         spec.settings = {kv_settings.data(), kv_settings.size()};
         spec.provider = active_provider ? &*active_provider : nullptr;
         const bool is_qwen4_geo = kv_geometry.n_embd == 2048 && kv_geometry.n_ff == 512 &&
-                                  kv_geometry.n_layers == 40 && kv_geometry.n_expert == 256;
+                                  (kv_geometry.n_layers == 40 || kv_geometry.n_layers == 48) && kv_geometry.n_expert == 256;
         if (is_qwen4_geo) {
             spec.model = strata::models::qwen4::kDescriptor;
+            // Agnes 3.1 Flash: the same layers, 48 of them
+            spec.model.moe.num_layers = spec.model.moe.moe_layers = spec.model.virtual_visits = (int) kv_geometry.n_layers;
         }
         spec.contract = contract;
         spec.scheduler = bcfg;
@@ -13690,6 +13730,13 @@ int main(int argc, char** argv) {
                          (double) o.ram_keep / 1073741824.0, (double) o.ram_keep / 1073741824.0, (double) ram_fallback_headroom / 1073741824.0,
                          (double) strata::core::fallback_safety_headroom(kWindowsHost) / 1073741824.0);
         const int arena_threads = o.pool_workers > 0 ? std::min(6, o.pool_workers) : 6;
+        // STRATA_LOOP_SHARE=2: one copy of the repeated layers' experts in RAM as well.  It does not depend on the shared VRAM slots
+        // (decided at the cache below): every reader of the arena gets the owner's blob, whichever pass asks.
+        if (const char* ls = ::strata::program::RuntimeConfig::value("STRATA_LOOP_SHARE"); ls != nullptr && std::atoi(ls) > 1) {
+            std::string why;
+            arena_src.set_layer_owners(loop_share_owners(g, strata::kernels::cpu::expert_layout(), why));
+            if (!why.empty()) std::fprintf(stderr, "strata generate: STRATA_LOOP_SHARE=%s: one copy per layer in RAM: %s\n", ls, why.c_str());
+        }
         const bool arena_ok = arena_src.open(o.pack, g.n_layers, g.n_expert, arena_threads, err, pin_limit,
                                              o.shared_expert_arena);
         strata::core::pin_note_arena(arena_src.pinned_arena_bytes());
@@ -13893,6 +13940,51 @@ int main(int argc, char** argv) {
     }
 #endif
     strata::core::ExpertCache xcache;
+    // STRATA_LOOP_SHARE=1 (opt-in): Agnes 3.1 Flash runs its layers 16-19 three times (16-19, 20-23, 24-27) over the same
+    // experts.  The three passes then share one set of slots.  loop_canon[l] is the layer that owns the slots of layer `l`
+    // (the vector is empty when the switch is off).  The owners' rows of `host_res` and of the usage counts are the truth;
+    // the repeated passes' rows of `host_res` are copies of them (`loop_mirror`), so every reader keeps its own layer index.
+    // Decided here, before the slots are sized (they are sized by the profile's order) and once the arena is the source.
+    std::vector<int32_t> loop_canon;
+    auto loop_alias = [&loop_canon](int64_t l) { return !loop_canon.empty() && loop_canon[(size_t) l] != (int32_t) l; };
+    if (const char* ls = ::strata::program::RuntimeConfig::value("STRATA_LOOP_SHARE"); ls != nullptr && std::atoi(ls) > 0) {
+        std::string why;
+        if (!o.serve) why = "it needs --serve";
+        else if (o.adapt_async == 0 || o.adapt_every <= 0 || o.adapt_swaps <= 0)
+            why = "it needs --adapt-async 1 with --adapt-every and --adapt-swaps above 0";
+        else if (o.batch > 0) why = "not with --batch";
+        else if (o.pipeline_windows > 0) why = "not with --pipeline-windows";
+        else if (multi_gpu || !stages.empty() || peer_on(o)) why = "it needs one GPU";
+        else if (remote_caches || o.remote_expert_opt) why = "not with helper GPUs";
+#ifdef STRATA_Q4_TP2
+        else if (tp2_active) why = "not with the tensor-parallel mode";
+#endif
+        else if (!native_pack || o.expert_cache_per_layer || nib::any_on()) why = "it needs plain native expert slots in the profile's order";
+        else if (srcp != &arena_src) why = "it needs every expert in RAM (the expert arena)";
+        else if (profile.empty()) why = "it needs --expert-profile";
+        else loop_canon = loop_share_owners(g, strata::kernels::cpu::expert_layout(), why);
+        if (!why.empty()) {
+            std::fprintf(stderr, "strata generate: STRATA_LOOP_SHARE=%s: the expert slots are not shared: %s\n", ls, why.c_str());
+        } else {
+            // the ranking of the owners alone: a loop expert keeps the best place any of its passes had.  The slots are sized
+            // and admitted by the position in this list, so nothing may be in it twice.  (`profile_loaded` keeps the whole list.)
+            const size_t before = profile.size();
+            std::vector<uint8_t> seen((size_t) (g.n_layers * g.n_expert), 0);
+            std::vector<std::pair<int32_t, int32_t>> own;
+            own.reserve(before);
+            for (const auto& pr : profile) {
+                const int32_t c = loop_canon[(size_t) pr.first];
+                uint8_t& s = seen[(size_t) c * (size_t) g.n_expert + (size_t) pr.second];
+                if (s != 0) continue;
+                s = 1;
+                own.emplace_back(c, pr.second);
+            }
+            profile.swap(own);
+            xcache.set_layer_canon(loop_canon.data());
+            std::fprintf(stderr, "strata generate: STRATA_LOOP_SHARE=%s: layers 20-27 use the expert slots of layers 16-19 "
+                                 "(three passes, one set of slots): %zu ranked pairs -> %zu\n", ls, before, profile.size());
+        }
+    }
     // THE HEAD BEFORE THE CACHE: the native head and the logits are allocated above, before the expert arena (#620)
     const bool auto_cache = o.expert_cache < 0;
     // #8724: set where an integrated GPU's auto cache is sized from the RAM the OS has left (HIP, not Windows).  The native-pack
@@ -16392,6 +16484,7 @@ int main(int argc, char** argv) {
     drive.d.pool = &pool;
     drive.d.src = srcp;
     drive.d.n_expert = g.n_expert;
+    drive.d.layer_canon = loop_canon.empty() ? nullptr : loop_canon.data();   // STRATA_LOOP_SHARE
     drive.d.jobs.resize((size_t) K);
     // P1.8 (PR 4972, re-checked as residency changes): when every routed expert sits in the GPU caches the decode reads nothing
     // from the file tier, and its Linux defaults (io prefetch, the decode gate) and the routing-aware prefetch only cost time.
@@ -17174,6 +17267,15 @@ int main(int argc, char** argv) {
     int64_t tier_kvg_lo0 = -1;        // kvg.lo when snapshot was captured (guards --kv-grow unmapped VMM hole)
     int64_t tier_kvg_top0 = -1;       // kvg.top when snapshot was captured
 #endif
+    // STRATA_LOOP_SHARE: the repeated passes' rows become copies of their owners' rows.  Every change of `host_res` is made in
+    // the owners' rows; this runs before the table is uploaded and before anything reads it again.  Off: nothing.
+    auto loop_mirror = [&host_res, &loop_canon, &g]() {
+        if (loop_canon.empty() || host_res.empty()) return;
+        const size_t n = (size_t) g.n_expert;
+        for (size_t l = 0; l < loop_canon.size(); ++l)
+            if (const size_t c = (size_t) loop_canon[l]; c != l)
+                std::memcpy(host_res.data() + l * n, host_res.data() + c * n, n * sizeof(int32_t));
+    };
     // The residency table is read by kernels on non-blocking streams, which do not wait for the legacy stream a plain
     // cudaMemcpy runs on, and a pageable copy can return before its DMA has landed: each upload waits for its own copy
     // (the current device's legacy stream, stream 0 - nothing else; HIP has no cudaStreamLegacy name, #550).
@@ -17182,7 +17284,8 @@ int main(int argc, char** argv) {
     // (7/7 hangs on 2x RX 6900 XT), so each device uses its own non-blocking stream and portable page-locked mirror.
     // Layer split only (#12248, #12304): on one RX 6900 XT the extra stream stalled ~90 expert uploads per 25K prompt
     // for ~10 ms each (Qwen4 prompt -10%); a single card keeps the plain copy.
-    auto res_put = [&host_res, multi_gpu](int32_t* dst) -> cudaError_t {
+    auto res_put = [&host_res, &loop_mirror, multi_gpu](int32_t* dst) -> cudaError_t {
+        loop_mirror();
 #if defined(STRATA_USE_HIP)
         struct Lane {
             cudaStream_t stream = nullptr;
@@ -17349,6 +17452,19 @@ int main(int argc, char** argv) {
 #endif
         std::fprintf(stderr, "strata generate: token graph hit path: %lld resident experts, decided on the device\n",
                      (long long) resident);
+        if (!loop_canon.empty()) {
+            int64_t own = 0, shared = 0;   // the slots in use, and those of them that serve three passes
+            for (int64_t l = 0; l < g.n_layers; ++l) {
+                if (loop_alias(l)) continue;
+                const int64_t in = std::count_if(host_res.begin() + (ptrdiff_t) (l * g.n_expert),
+                                                 host_res.begin() + (ptrdiff_t) ((l + 1) * g.n_expert),
+                                                 [](int32_t s) { return s != strata::core::kNotResident; });
+                own += in;
+                if (std::count(loop_canon.begin(), loop_canon.end(), (int32_t) l) > 1) shared += in;
+            }
+            std::fprintf(stderr, "strata generate: STRATA_LOOP_SHARE: %lld slots in use, %lld of them hold an expert for three passes\n",
+                         (long long) own, (long long) shared);
+        }
     }
     if (!o.no_capture && !o.no_token_graph && layer_dump == nullptr && half_dump == nullptr &&
         (hit_fn == nullptr || thits.on()) && !native_pack && !multi_gpu) {   // a split's token graph cannot span stages
@@ -18008,12 +18124,13 @@ int main(int argc, char** argv) {
             if (owner.empty()) {
                 owner.assign((size_t) xcache.slots(), -1);
                 for (size_t i = 0; i < host_res.size(); ++i)
-                    if (host_res[i] >= 0 && host_res[i] < xcache.slots()) owner[(size_t) host_res[i]] = (int32_t) i;
+                    if (host_res[i] >= 0 && host_res[i] < xcache.slots() && !loop_alias((int64_t) i / g.n_expert))
+                        owner[(size_t) host_res[i]] = (int32_t) i;
                 rank.assign(host_res.size(), (int32_t) profile.size());
                 for (size_t pr = 0; pr < profile.size(); ++pr)
                     rank[(size_t) profile[pr].first * (size_t) g.n_expert + (size_t) profile[pr].second] = (int32_t) pr;
                 for (size_t i = 0; i < host_res.size(); ++i)
-                    if (host_res[i] >= kvg.top) cold.emplace_back(heat((int32_t) i), (int32_t) i);
+                    if (host_res[i] >= kvg.top && !loop_alias((int64_t) i / g.n_expert)) cold.emplace_back(heat((int32_t) i), (int32_t) i);
                 std::sort(cold.begin(), cold.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
             }
             --kvg.lo;
@@ -18051,6 +18168,7 @@ int main(int argc, char** argv) {
                 if (r.mapped(c))
                     if (const strata::core::VmmChunk h = r.unmap(c)) kvg.spare.push_back(h);
         }
+        if (gave > 0) loop_mirror();
         if (gave > 0 &&
             cudaMemcpy(d_res, host_res.data(), host_res.size() * sizeof(int32_t), cudaMemcpyHostToDevice) != cudaSuccess) {
             std::fprintf(stderr, "strata: the residency table upload failed: %s\n", cudaGetErrorString(cudaGetLastError()));
@@ -18272,13 +18390,14 @@ int main(int argc, char** argv) {
                 if (owner.empty()) {
                     owner.assign((size_t) xcache.slots(), -1);
                     for (size_t i = 0; i < host_res.size(); ++i)
-                        if (host_res[i] >= 0 && host_res[i] < xcache.slots()) owner[(size_t) host_res[i]] = (int32_t) i;
+                        if (host_res[i] >= 0 && host_res[i] < xcache.slots() && !loop_alias((int64_t) i / g.n_expert))
+                            owner[(size_t) host_res[i]] = (int32_t) i;
                     rank.assign(host_res.size(), (int32_t) profile.size());
                     for (size_t r = 0; r < profile.size(); ++r)
                         rank[(size_t) profile[r].first * (size_t) g.n_expert + (size_t) profile[r].second] = (int32_t) r;
                     for (size_t i = 0; i < host_res.size(); ++i) {
                         const int32_t s = host_res[i];
-                        if (s >= kvg.top && s < xcache.slots()) {
+                        if (s >= kvg.top && s < xcache.slots() && !loop_alias((int64_t) i / g.n_expert)) {
                             const uint64_t room = xcache.slot_offset(s + 1) - xcache.slot_offset(s);
                             cold.push_back({heat((int32_t) i), (int32_t) i, s, room});
                         }
@@ -18320,6 +18439,7 @@ int main(int argc, char** argv) {
                     ++kvg.evicted;
                 }
             }
+            if (gave > 0) loop_mirror();
             // a device-to-device cudaMemcpy does not wait for the copy: the moves still read the slots given up, and a
             // chunk unmapped under a copy faults it (the error then sticks to whatever runs next)
             if (gave > 0 && cudaDeviceSynchronize() != cudaSuccess) {
@@ -24457,6 +24577,16 @@ int main(int argc, char** argv) {
         res_patch_ready = res_pairs != nullptr;
         auto res_sync = [&](bool check, std::string& e) -> bool {
             if (drive.d.res_dirty) {
+                if (!loop_canon.empty()) {   // STRATA_LOOP_SHARE: a changed expert of 16-19 changes the other two passes' entries too
+                    loop_mirror();
+                    const size_t changed = drive.d.res_dirty_idx.size();
+                    for (size_t k = 0; k < changed; ++k) {
+                        const int64_t i = drive.d.res_dirty_idx[k], l = i / g.n_expert;
+                        for (int64_t a = 0; a < g.n_layers; ++a)
+                            if (a != l && loop_canon[(size_t) a] == (int32_t) l)
+                                drive.d.res_dirty_idx.push_back((int32_t) (a * g.n_expert + i % g.n_expert));
+                    }
+                }
                 const int64_t n = res_patch_pairs(drive.d.res_dirty_idx, host_res, res_pairs, kResPatchCap);
                 cudaError_t r = cudaSuccess;
                 if (n >= 0) {
@@ -24544,6 +24674,7 @@ int main(int argc, char** argv) {
         // the VRAM tier follows the conversation (the same rule as the speculative loop below)
         auto adapt = [&](const std::vector<float>& usage_snap) -> bool {
             if (!pending.empty()) return true;   // the previous swaps are still in flight
+            if (!loop_canon.empty()) return true;   // STRATA_LOOP_SHARE: the asynchronous tier alone swaps (this one evicts beside the table's upload)
             if (remote_opt && !remote_opt->adapt(usage_snap, host_res, pending, o.adapt_swaps, *srcp)) return false;
             const bool zs_on = adapt_zero_stall;
             if (zs_on) {
@@ -25006,6 +25137,7 @@ int main(int argc, char** argv) {
         if (a_xlayer) {
             std::map<std::pair<uint64_t, uint64_t>, size_t> seen;
             for (int64_t l = 0; l < g.n_layers; ++l) {
+                if (loop_alias(l)) continue;   // STRATA_LOOP_SHARE: its slots are another layer's
                 const std::pair<uint64_t, uint64_t> key{(uint64_t) nib::slot_bytes(l),
                                                         (uint64_t) strata::kernels::cpu::expert_layout().blob_bytes(l)};
                 const auto it = seen.emplace(key, a_groups.size());
@@ -25073,6 +25205,7 @@ int main(int argc, char** argv) {
                 }
             }
             for (int64_t l = 0; !a_xlayer && l < g.n_layers; ++l) {
+                if (loop_alias(l)) continue;   // STRATA_LOOP_SHARE: its slots and its counts are another layer's
                 cand.clear();
                 vict.clear();
                 const float* u = a_usage.data() + l * g.n_expert;
@@ -25253,6 +25386,7 @@ int main(int argc, char** argv) {
             return apatch && (strata::core::ab_names("STRATA_ADAPT_ASYNC_PATCH") ? strata::core::ab_side().load() != 0 : apatch_env());
         };
         auto a_table = [&](bool drain, bool in) {
+            loop_mirror();   // (STRATA_LOOP_SHARE: the patch below does not pass res_put, and the CPU pool reads every pass's row)
             if (!drain && apatch_now()) {
                 const size_t lo = in ? a_rng.landed_begin(false) : 0, hi = in ? a_rng.landed_end(false, aswaps.size()) : aswaps.size();
                 for (size_t i = lo; i < hi; ++i)
@@ -25474,8 +25608,19 @@ int main(int argc, char** argv) {
             if (astate == AState::SwapIn)   // --adapt-async: the same for a round past its step 2
                 for (const ASwap& w : aswaps) resident[(size_t) w.layer * g.n_expert + w.in] = 1;
             for (const auto& [i, slot] : rl_q) { (void) slot; resident[(size_t) i] = 1; }   // STRATA_REFILL_LATE: on their way back
+            std::vector<double> loop_heat;   // STRATA_LOOP_SHARE: every pass's row is ranked as its owner's (a start without the switch reads them)
+            if (!loop_canon.empty()) {
+                loop_heat = heat;
+                const size_t ne = (size_t) g.n_expert;
+                for (size_t l = 0; l < loop_canon.size(); ++l)
+                    if (const size_t c = (size_t) loop_canon[l]; c != l)
+                        for (size_t x = 0; x < ne; ++x) {
+                            resident[l * ne + x] = resident[c * ne + x];
+                            loop_heat[l * ne + x] = loop_heat[c * ne + x];
+                        }
+            }
             std::string e;
-            const auto ranked = strata::core::rank_learned_profile(g.n_layers, g.n_expert, resident, heat,
+            const auto ranked = strata::core::rank_learned_profile(g.n_layers, g.n_expert, resident, loop_canon.empty() ? heat : loop_heat,
                                                                    profile_loaded);
             if (strata::core::write_expert_profile(o.expert_profile_save, g.n_layers, g.n_expert, ranked, e))
                 std::fprintf(stderr, "strata serve: expert profile saved to %s (%s)\n", o.expert_profile_save.c_str(),
@@ -25853,6 +25998,7 @@ int main(int argc, char** argv) {
         if ((ram_adapt2.on && ram_adapt2.prompt_w > 0.0f) || prompt_warm_on) {
             sp.on_routes = [&](int64_t l, const int32_t* ids, int64_t n) {
                 if (l < 0 || l >= g.n_layers || n <= 0) return;
+                if (!loop_canon.empty()) l = loop_canon[(size_t) l];   // STRATA_LOOP_SHARE: the counts of a pass go to the slots' owner
                 if (ram_adapt2.on && ram_adapt2.prompt_w > 0.0f && !ram_adapt2.seed.empty()) {
                     const float per = ram_adapt2.prompt_w * 20.0f * (float) g.n_expert_used / (float) n;   // = w x 20 / tokens
                     float* sd = ram_adapt2.seed.data() + l * g.n_expert;
@@ -26121,7 +26267,7 @@ int main(int argc, char** argv) {
                 }
 #endif
                 stsum.pool_cores = pool.workers();
-                stsum.file_has_draft_layer = (!o.mtp.empty() || !o.draft_model.empty() || wt.find("blk.40.ffn_gate_inp.weight") != nullptr);
+                stsum.file_has_draft_layer = (!o.mtp.empty() || !o.draft_model.empty() || wt.find("blk." + std::to_string(g.n_layers) + ".ffn_gate_inp.weight") != nullptr);
                 std::fprintf(stderr, "%s\n", strata::program::telemetry::format_start_summary(stsum).c_str());
                 for (const std::string& warn : strata::program::telemetry::start_warnings(stsum))
                     std::fprintf(stderr, "%s\n", warn.c_str());
@@ -26684,6 +26830,7 @@ int main(int argc, char** argv) {
                             const int64_t lo_i = cd.lo * g.n_expert;
                             const int64_t hi_i = std::min<int64_t>(cd.hi * g.n_expert, (int64_t) host_res.size());
                             for (int64_t i = lo_i; i < hi_i; ++i) {
+                                if (loop_alias(i / g.n_expert)) continue;   // STRATA_LOOP_SHARE: its owner's row has the slot
                                 const int32_t slot = host_res[(size_t) i];
                                 if (slot >= new_slots) {
                                     const int64_t layer = i / g.n_expert;
@@ -26710,6 +26857,10 @@ int main(int argc, char** argv) {
                     }
                     const bool shrunk = cd.c->shrink(keep, e);
                     strata::core::evict_slots_past(host_res, cd.c->slots(), cd.lo, cd.hi, g.n_expert, vram_evicted);
+                    if (!loop_canon.empty())   // STRATA_LOOP_SHARE: one entry a slot, the owner's
+                        vram_evicted.erase(std::remove_if(vram_evicted.begin(), vram_evicted.end(),
+                                                          [&](const std::pair<int32_t, int32_t>& v) { return loop_alias(v.first / g.n_expert); }),
+                                           vram_evicted.end());
                     if (!shrunk) { relend(); res_upload(); return false; }
                 } else if (mapped < cd.c->full_bytes()) {
                     std::string gerr;
@@ -34521,6 +34672,9 @@ int main(int argc, char** argv) {
                         } else if (tier_res0.size() == host_res.size()) {
                             std::vector<strata::core::TierResetFill> tf;
                             if (strata::core::tier_reset_plan(host_res, tier_res0, g.n_expert, tf)) {
+                                if (!loop_canon.empty())   // STRATA_LOOP_SHARE: a slot is filled once, from its owner's blob
+                                    tf.erase(std::remove_if(tf.begin(), tf.end(),
+                                                            [&](const strata::core::TierResetFill& f) { return loop_alias(f.layer); }), tf.end());
                                 cudaStreamSynchronize(main_stream);
                                 const auto& tlay = strata::kernels::cpu::expert_layout();
                                 std::string terr;
@@ -35637,6 +35791,7 @@ int main(int argc, char** argv) {
                     if (p.sp != nullptr) p.sp->reset_borrow_tracking();
                     for (int64_t l = p.lb; l < p.le; ++l)              // THIS participant's layers only
                         for (int64_t ex = 0; ex < g.n_expert; ++ex) {
+                            if (loop_alias(l)) break;   // STRATA_LOOP_SHARE: lent once, by the owner (res_upload below empties the other rows)
                             const size_t i = (size_t) (l * g.n_expert + ex);
 #ifdef STRATA_Q4_LITE
                             if (host_res[i] >= 0 && host_res[i] >= first && host_res[i] < p.cache->slots()) {

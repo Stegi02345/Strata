@@ -6148,7 +6148,8 @@ bool ExpertDispatch::fetch_can(int64_t layer) const {
     return fetch_admit > 0 && res_mut != nullptr && !usage.empty() && plan != nullptr &&
            (plan->pcie_mode == 2 || plan->pcie_mode == 0) &&
            plan->dst2 != nullptr && peer == nullptr && remote_count == 0 && fs == nullptr && pcie_num > 0 &&
-           src != nullptr && (plan->pcie_mode == 0 || src->pcie_layer(layer)) && !q4s_layout();
+           src != nullptr && (plan->pcie_mode == 0 || src->pcie_layer(layer)) && !q4s_layout() &&
+           layer_canon == nullptr;   // (STRATA_LOOP_SHARE: an admission here would change one pass's row of `host_res` alone)
 }
 
 void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, const float* weights, int64_t n_embd,
@@ -6352,9 +6353,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
     pt("begin");
     d.src->begin_layer(d.layers, ids, n_tok * k);
     pt("begun");
+    // STRATA_LOOP_SHARE: a repeated pass counts for the layer whose slots it uses
+    const int64_t use_layer = d.layer_canon != nullptr ? (int64_t) d.layer_canon[d.layers] : d.layers;
     if (!d.usage.empty())
         for (int64_t i = 0; i < n_tok * k; ++i)
-            if (ids[i] >= 0 && ids[i] < d.n_expert) d.usage[(size_t) d.layers * (size_t) d.n_expert + (size_t) ids[i]] += 1.0f;
+            if (ids[i] >= 0 && ids[i] < d.n_expert) d.usage[(size_t) use_layer * (size_t) d.n_expert + (size_t) ids[i]] += 1.0f;
     // ---- plan v0.3 P6: the GPU's share, decided and published FIRST so the GPU starts while the CPU works.
     // Distinct experts in routing order; resident ones and the last pcie_num/256 of the missed ones go to the GPU.
     const int64_t n = n_tok * k;
@@ -6456,7 +6459,7 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
             return;
         }
         ReferenceWindow window{P.staging_cap};
-        const float* use = d.usage.empty() ? nullptr : d.usage.data() + (size_t) d.layers * (size_t) d.n_expert;
+        const float* use = d.usage.empty() ? nullptr : d.usage.data() + (size_t) use_layer * (size_t) d.n_expert;
         bool pick[kMaxWindowEntries];
         if (fetch_on) {
             int mq[kMaxWindowEntries], nm = 0;
@@ -7389,7 +7392,7 @@ bool check_experts_gguf(const std::string& gguf, const strata::kernels::cpu::Exp
 // an aligned buffer and scattered into the blobs - no copy through the file cache when the drive is read anyway.
 LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata::kernels::cpu::ExpertLayout& lay,
                             int threads, bool unbuffered, const std::atomic<int>* ready, const PadMap* pad,
-                            bool drop_behind) {
+                            bool drop_behind, const std::vector<int32_t>* owners) {
     // where blob (l, e) goes in `dst`: packed (experts.bin) or the padded layout of pin by need
     auto dst_blob = [&lay, pad](int64_t l, int64_t e) -> uint64_t {
         return pad != nullptr ? pad->blob_off(l, e) : lay.blob_offset(l, e);
@@ -7429,6 +7432,7 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
             for (;;) {
                 const int64_t l = next.fetch_add(1);
                 if (l >= lay.n_layers || bad) break;
+                if (owners != nullptr && (*owners)[(size_t) l] != (int32_t) l) continue;   // STRATA_LOOP_SHARE=2: the owner's read fills it
                 wait_ready(l);
                 const auto& fm = lay.fmt[(size_t) l];
                 const uint64_t blob = lay.bytes[(size_t) l];
@@ -7508,6 +7512,7 @@ LoadStats load_experts_gguf(const std::string& gguf, uint8_t* dst, const strata:
         for (;;) {
             const int64_t l = next.fetch_add(1);
             if (l >= lay.n_layers || bad) break;
+            if (owners != nullptr && (*owners)[(size_t) l] != (int32_t) l) continue;   // STRATA_LOOP_SHARE=2: the owner's read fills it
             wait_ready(l);
             const auto& fm = lay.fmt[(size_t) l];
             const uint64_t blob = lay.bytes[(size_t) l];
@@ -7570,16 +7575,57 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     close();
     const std::string path = pack_dir + "/experts.bin";
     // plan v0.3 P6: the layout (canonical, or a native pack's per-layer blobs) was loaded by the driver
-    const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
-    if (lay.n_layers != n_layers || lay.n_expert != n_expert) {
+    const strata::kernels::cpu::ExpertLayout& pack_lay = strata::kernels::cpu::expert_layout();
+    if (pack_lay.n_layers != n_layers || pack_lay.n_expert != n_expert) {
         err = "ArenaExpertSource: the expert layout was loaded for a different geometry";
         return false;
     }
+    // plan v0.3 P6: no experts.bin in a native pack -> the experts come straight from the GGUF
+    const bool from_gguf = !std::ifstream(path, std::ios::binary) && pack_lay.native && !pack_lay.gguf_off.empty() && !gguf_.empty();
+    // STRATA_LOOP_SHARE=2 (set_layer_owners): `lay` below is a copy of the pack's layout in which a layer with an owner has the
+    // owner's offset and the layers after it move up.  The GGUF offsets and the sizes stay, and so does the pack's own layout.
+    strata::kernels::cpu::ExpertLayout shared_lay;
+    bool share = !owners_.empty();
+    if (share) {
+        const char* no = nullptr;
+        const char* mm = std::getenv("STRATA_ARENA_MMAP");
+        const char* dr = std::getenv("STRATA_DEFERRED_REGISTER");
+        if (!from_gguf) no = "the experts are not read from the GGUF";
+        else if (!shared_arena_file.empty()) no = "not with --shared-expert-arena";
+        else if ((mm != nullptr && mm[0] == '1') || (dr != nullptr && dr[0] != 0 && dr[0] != '0'))
+            no = "not with STRATA_ARENA_MMAP or STRATA_DEFERRED_REGISTER";
+#if defined(STRATA_HAVE_Q4S)
+        else if (pack_lay.sk) no = "the experts have their own sizes";
+#endif
+        else if (owners_.size() != (size_t) n_layers) no = "the list of owners is for another model";
+        for (int64_t l = 0; no == nullptr && l < n_layers; ++l) {
+            const int64_t o = owners_[(size_t) l];
+            if (o < 0 || o > l || owners_[(size_t) o] != (int32_t) o || pack_lay.blob_bytes(o) != pack_lay.blob_bytes(l))
+                no = "the layers' experts differ in size";
+        }
+        if (no != nullptr) {
+            std::fprintf(stderr, "strata generate: STRATA_LOOP_SHARE=2: the expert arena keeps one copy per layer (%s)\n", no);
+            share = false;
+        } else {
+            shared_lay = pack_lay;
+            uint64_t at = 0;
+            int once = 0;
+            for (int64_t l = 0; l < n_layers; ++l) {
+                const size_t o = (size_t) owners_[(size_t) l];
+                if (o != (size_t) l) { shared_lay.offset[(size_t) l] = shared_lay.offset[o]; ++once; continue; }
+                shared_lay.offset[(size_t) l] = at;
+                at += pack_lay.blob_bytes(l) * (uint64_t) n_expert;
+            }
+            shared_lay.total = at;
+            shared_off_ = shared_lay.offset;
+            std::fprintf(stderr, "strata generate: STRATA_LOOP_SHARE=2: %d layers read their experts from another layer's place in the expert "
+                                 "arena: %.2f GiB instead of %.2f GiB\n", once, (double) at / 1073741824.0, (double) pack_lay.total / 1073741824.0);
+        }
+    }
+    const strata::kernels::cpu::ExpertLayout& lay = share ? shared_lay : pack_lay;
     const int64_t blob = (int64_t) lay.max_blob;
     const uint64_t want = lay.total;
 
-    // plan v0.3 P6: no experts.bin in a native pack -> the experts come straight from the GGUF
-    const bool from_gguf = !std::ifstream(path, std::ios::binary) && lay.native && !lay.gguf_off.empty() && !gguf_.empty();
     // SIZE CHECK BEFORE THE ALLOCATION, not after.  A wrong pack should name the two numbers rather than spend
     // 34 GB and a minute of loading first.
     if (from_gguf) {
@@ -7821,6 +7867,11 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
     // longer than the file: a copy of a whole VRAM slot (the largest blob) may then start at any expert.
     std::vector<uint64_t> bounds, loff, lbytes;
     for (int64_t l = 0; l < n_layers; ++l) {
+        if (share) {   // STRATA_LOOP_SHARE=2: one slice per place, a shared layer uses its owner's
+            const size_t o = (size_t) owners_[(size_t) l];
+            slice_of_.push_back(o == (size_t) l ? (int32_t) bounds.size() : slice_of_[o]);
+            if (o != (size_t) l) continue;
+        }
         bounds.push_back(lay.layer_offset(l));
         loff.push_back(lay.layer_offset(l));
         lbytes.push_back(lay.blob_bytes(l) * (uint64_t) n_expert);
@@ -7837,10 +7888,11 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
         uint64_t at = 0;
         for (int64_t l = 0; l < n_layers; ++l) {
             const uint64_t b = lay.blob_bytes(l), s = (b + 4095) & ~(uint64_t) 4095;
-            pad_.dst_off.push_back(at);
+            const bool own = !share || owners_[(size_t) l] == (int32_t) l;   // (STRATA_LOOP_SHARE=2: a shared layer has its owner's place)
+            pad_.dst_off.push_back(own ? at : pad_.dst_off[(size_t) owners_[(size_t) l]]);
             pad_.blob.push_back(b);
             pad_.stride.push_back(s);
-            at += s * (uint64_t) n_expert;
+            if (own) at += s * (uint64_t) n_expert;
         }
         pad_.total = at;
     }
@@ -7858,7 +7910,9 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
         ex.reserve(pin_pairs_.size());
         std::vector<uint8_t> seen((size_t) (n_layers * n_expert), 0);
         for (size_t i = 0; i < pin_pairs_.size(); ++i) {
-            const int64_t l = pin_pairs_[i].first, e = pin_pairs_[i].second;
+            int64_t l = pin_pairs_[i].first;
+            const int64_t e = pin_pairs_[i].second;
+            if (share && l >= 0 && l < n_layers) l = owners_[(size_t) l];   // STRATA_LOOP_SHARE=2: a shared place is registered once
             if (l < 0 || l >= n_layers || e < 0 || e >= n_expert || seen[(size_t) (l * n_expert + e)]) continue;
             seen[(size_t) (l * n_expert + e)] = 1;
             ex.push_back({arena_off(l, e), pad_.stride[(size_t) l], i, i < pin_first_ ? 0 : 1});
@@ -7975,7 +8029,7 @@ bool ArenaExpertSource::open(const std::string& pack_dir, int64_t n_layers, int6
         std::fprintf(stderr, "strata generate: shared expert arena: already filled by another engine; the read is skipped\n");
     } else if (from_gguf) {
         st = load_experts_gguf(gguf_, a->data(), lay, readers, unbuffered, rp, padded_ ? &pad_ : nullptr,
-                               drop_behind_read);
+                               drop_behind_read, share ? &owners_ : nullptr);
     } else {
         if (unbuffered && !padded_) st = load_experts_direct(path, a->data(), loff, lbytes, readers, /*chunk=*/8u << 20, rp);
         if (!unbuffered || padded_ || (!st.ok && st.error.empty()))   // unaligned ranges / the padded layout: the buffered reader
@@ -8097,6 +8151,8 @@ void ArenaExpertSource::close() {
     base_ = nullptr;
     blobs_ = 0;
     n_expert_ = 0;
+    shared_off_.clear();
+    slice_of_.clear();
 #if defined(STRATA_Q4_LITE)
     pinned_bytes_ = 0;
 #endif
@@ -8147,6 +8203,8 @@ int64_t ArenaExpertSource::pin_range_of(uint64_t off, uint64_t len) const {
 }
 
 uint64_t ArenaExpertSource::arena_off(int64_t layer, int64_t expert) const {
+    if (!padded_ && !shared_off_.empty())   // STRATA_LOOP_SHARE=2: a shared layer's blobs are its owner's
+        return shared_off_[(size_t) layer] + (uint64_t) expert * strata::kernels::cpu::expert_layout().blob_bytes(layer);
     return padded_ ? pad_.blob_off(layer, expert) : strata::kernels::cpu::expert_layout().blob_offset(layer, expert);
 }
 
@@ -8159,7 +8217,7 @@ bool ArenaExpertSource::pinned(int64_t layer, int64_t expert) const {
     if (base_ == nullptr || layer < 0 || expert < 0 || expert >= n_expert_) return false;
     const auto& lay = strata::kernels::cpu::expert_layout();
     if (ranges_) return pin_range_of(arena_off(layer, expert), lay.blob_bytes(layer)) >= 0;   // the whole blob inside ONE registered range
-    return lay.blob_offset(layer, expert) + lay.blob_bytes(layer) <= pinned_bytes_;
+    return arena_off(layer, expert) + lay.blob_bytes(layer) <= pinned_bytes_;
 }
 
 const uint8_t* ArenaExpertSource::device_alias(int64_t layer, int64_t expert) const {
@@ -8172,10 +8230,11 @@ const uint8_t* ArenaExpertSource::device_alias(int64_t layer, int64_t expert) co
     }
     if (dev_slice_.empty() || !pinned(layer, expert)) return nullptr;
     const auto& lay = strata::kernels::cpu::expert_layout();
-    if (slice_bytes_ == 0) return dev_slice_[0] + lay.blob_offset(layer, expert);
-    // one registration slice per layer
-    if ((size_t) layer >= dev_slice_.size()) return nullptr;
-    return dev_slice_[(size_t) layer] + (uint64_t) expert * lay.blob_bytes(layer);
+    if (slice_bytes_ == 0) return dev_slice_[0] + arena_off(layer, expert);
+    // one registration slice per layer (STRATA_LOOP_SHARE=2: per place in the arena)
+    const size_t s = slice_of_.empty() ? (size_t) layer : (size_t) slice_of_[(size_t) layer];
+    if (s >= dev_slice_.size()) return nullptr;
+    return dev_slice_[s] + (uint64_t) expert * lay.blob_bytes(layer);
 }
 
 const uint8_t* ArenaExpertSource::blob(int64_t layer, int64_t expert) {
