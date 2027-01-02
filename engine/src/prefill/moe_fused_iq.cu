@@ -5360,6 +5360,22 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
 
 bool native_wide() { const DevInfo& d = dev_info(); return d.occ_nt > 0 || d.ws; }
 
+bool native_dm16(int gu_type, int d_type) {
+#if !defined(__HIPCC__)
+    if constexpr (kKqDownGeo) {
+        if (!native_supported(gu_type, d_type)) return false;
+        const DevInfo& d = dev_info();
+        if (!d.ok || d.t75 || d.occ_nt > 0 || d.ws) return false;
+        // both dispatches of experts_native (the KQP one and the ordinary one) ask these flags for a K-quant down
+        if (d_type == T_Q4_K) return d.dm16_q4k;
+        if (d_type == T_Q5_K) return d.dm16_q5k;
+        if (d_type == T_Q6_K) return d.dm16_q6k;
+    }
+#endif
+    (void) gu_type; (void) d_type;
+    return false;
+}
+
 void experts_native(const WideBatch& b, const NativeGeom& g, int n_expert, int64_t n, const void* scratch, const void* xa,
                     const int32_t* src, void* ha, float* dm, void* stream, bool want_dm16, bool* dm16_out) {
     (void) want_dm16;
