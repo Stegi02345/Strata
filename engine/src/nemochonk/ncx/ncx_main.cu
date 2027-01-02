@@ -1183,6 +1183,10 @@ struct Engine {
     size_t cpu_jobs_cap = 8 * TOPK;
     double cpu_short_job_s = 0.0;      // measured amortized CPU wall seconds per 1-token expert in batch mode
     double cpu_short_ref_bytes = 0.0;  // mean slab bytes of the short-prefill calibration batch
+    double cpu_short_rel[9] = {0, 1.0, 1.4, 1.8, 2.2, 2.6, 3.0, 3.4, 3.8};  // cost of one expert with 1..8 tokens, relative to one token (measured at load)
+    double cpu_short_adj = 1.0;        // measured / estimated CPU time of the batches so far (moving average)
+    double cpu_short_copy = std::getenv("NCX_CPU_SHORT_COPY") ? std::max(0.1, std::atof(std::getenv("NCX_CPU_SHORT_COPY"))) : 1.0;  // cost of an expert copy relative to its bytes at the measured link rate
+    double cpu_short_cost(size_t k) const { return (double)(k / 8) * cpu_short_rel[8] + cpu_short_rel[k % 8]; }
     double link_gbs = 0;  // measured pinned H2D bandwidth at load (CPU-expert policy, nc-vast)
     double cpu_calib_ratio = std::getenv("NCX_CPU_CALIB_RATIO") ? std::atof(std::getenv("NCX_CPU_CALIB_RATIO")) : 1.0;
     bool cpu_calib = false;  // sp-itl: fast link, CPU experts kept only if the timed CPU path beats the copy path
@@ -4447,13 +4451,14 @@ void Engine::setup_experts() {
                 }
                 const int nb = (int)spick.size();
                 if (nb >= 4) {
-                    std::vector<float> zs((size_t)nb * LAT), ys((size_t)nb * LAT);
+                    // jobs in token-major order: the first nb * m of them are nb experts with m tokens each
+                    std::vector<float> zs((size_t)nb * 8 * LAT), ys((size_t)nb * 8 * LAT);
                     for (size_t i = 0; i < zs.size(); ++i) zs[i] = 0.01f * (float)((int)(i % 37) - 18);
                     std::vector<ncx::NcxCpuExpertJob> js;
-                    js.reserve((size_t)nb);
+                    js.reserve((size_t)nb * 8);
                     double sum_b = 0.0;
-                    for (int k = 0; k < nb; ++k) {
-                        const int g = spick[(size_t)k];
+                    for (int k = 0; k < nb * 8; ++k) {
+                        const int g = spick[(size_t)(k % nb)];
                         const TierHome hm = source_home(g);
                         ncx::NcxCpuExpertJob j;
                         j.slab = (hm == HOME_PINNED) ? (tier.h_pin + tier.pin_off[(size_t)g]) : (tier.h_pageable.data() + tier.pageable_off[(size_t)g]);
@@ -4465,22 +4470,28 @@ void Engine::setup_experts() {
                         j.zh = nullptr;
                         j.y = ys.data() + (size_t)k * LAT;
                         js.push_back(j);
-                        sum_b += (double)pack.experts[(size_t)g].bytes;
+                        if (k < nb) sum_b += (double)pack.experts[(size_t)g].bytes;
                     }
                     cpool->run(js.data(), nb);  // 2 warmup reps
                     cpool->run(js.data(), nb);
-                    double dts[5] = {};
-                    for (int r = 0; r < 5; ++r) {
-                        const double t0s = now_s();
-                        cpool->run(js.data(), nb);
-                        dts[r] = now_s() - t0s;
-                    }
-                    std::sort(dts, dts + 5);
-                    cpu_short_job_s = std::max(1e-6, dts[1] / (double)nb);  // 25th-percentile (robust to OS scheduler spikes)
+                    double dts[4][9] = {};  // 1, 2, 4, 8 tokens per expert, in turns
+                    for (int r = 0; r < 9; ++r)
+                        for (int q = 0; q < 4; ++q) {
+                            const double t0s = now_s();
+                            cpool->run(js.data(), nb << q);
+                            dts[q][r] = now_s() - t0s;
+                        }
+                    for (auto& d : dts) std::sort(d, d + 9);
+                    cpu_short_job_s = std::max(1e-6, dts[0][1] / (double)nb);  // second best (robust to OS scheduler spikes)
+                    double rq[4];
+                    for (int q = 0; q < 4; ++q) rq[q] = std::max(q ? rq[q - 1] : 1.0, std::min((double)(1 << q), dts[q][1] / dts[0][1]));
+                    const double r1 = rq[0], r2 = rq[1], r4 = rq[2], r8 = rq[3];
+                    const double rel[9] = {0, r1, r2, (r2 + r4) / 2, r4, r4 + (r8 - r4) / 4, (r4 + r8) / 2, r4 + (r8 - r4) * 3 / 4, r8};
+                    std::copy(rel, rel + 9, cpu_short_rel);
                     cpu_short_ref_bytes = sum_b / (double)nb;
-                    std::fprintf(stderr, "[ncx] short-prefill hybrid CPU+GPU ON (T=9..%d, max_jobs=%zu): %.0f us/expert on %d CPU threads (%s) vs %.0f us/slab PCIe (%.1f GB/s)\n",
+                    std::fprintf(stderr, "[ncx] short-prefill hybrid CPU+GPU ON (T=9..%d, max_jobs=%zu): %.0f us/expert on %d CPU threads (%s) vs %.0f us/slab PCIe (%.1f GB/s); 2/4/8 tokens cost x%.2f/x%.2f/x%.2f, copy x%.2f\n",
                                  cpu_short_max_t, cpu_jobs_cap, 1e6 * cpu_short_job_s, cpool->threads(), cpool->isa(),
-                                 1e6 * cpu_short_ref_bytes / (link_gbs * 1e9), link_gbs);
+                                 1e6 * cpu_short_ref_bytes / (link_gbs * 1e9), link_gbs, r2, r4, r8, cpu_short_copy);
                 }
             }
         }
@@ -6559,6 +6570,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         for (int e : pp.touched) tier.heat[(size_t)(base_g + e)] += 1.0f;
     }
     std::vector<int> resident, missing, cpu_list;
+    double short_est = 0.0;  // estimated CPU seconds of this batch before the correction
     if (use_cpu && async_promo) {
         std::vector<int> non_pinned, pinned_miss;
         for (int e = 0; e < NEXP; ++e) {
@@ -6588,7 +6600,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         std::vector<int> ram_miss;
         ram_miss.reserve(pp.touched.size());
         double est_gpu = 0.0;
-        const double inv_link_bps = 1.0 / (link_gbs * 1e9);
+        const double inv_link_bps = cpu_short_copy / (link_gbs * 1e9);
         for (int e : pp.touched) {
             const int g = base_g + e;
             if (tier.res[(size_t)g] >= 0) { resident.push_back(e); continue; }
@@ -6611,7 +6623,6 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             if (ha != hb) return ha < hb;
             return pack.experts[(size_t)(base_g + a)].bytes > pack.experts[(size_t)(base_g + b)].bytes;
         });
-        const double pair_slope = cpool->int8() ? 1.0 : 0.40;
         const double inv_ref_b = 1.0 / std::max(1.0, cpu_short_ref_bytes);
         double est_cpu = 150e-6;  // wakeup + h_zf + h_ycpu H2D fixed overhead
         size_t cpu_pairs = 0;
@@ -6621,12 +6632,13 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             const TierHome home = source_home(g);
             const double b = (double)pack.experts[(size_t)g].bytes;
             const double t_pcie = b * inv_link_bps * (home == HOME_PAGEABLE ? 1.15 : 1.0);
-            const double t_cpu = cpu_short_job_s * (b * inv_ref_b) * (1.0 + pair_slope * (double)(k - 1));
+            const double t_raw = cpu_short_job_s * (b * inv_ref_b) * cpu_short_cost(k), t_cpu = t_raw * cpu_short_adj;
             const double cost_before = cpu_list.empty() ? est_gpu : std::max(est_cpu, est_gpu);
             const double cost_after = std::max(est_cpu + t_cpu, std::max(0.0, est_gpu - t_pcie));
             if (cpu_pairs + k <= cpu_jobs_cap && cost_after < cost_before) {
                 cpu_list.push_back(e);
                 est_cpu += t_cpu;
+                short_est += t_raw;
                 est_gpu = std::max(0.0, est_gpu - t_pcie);
                 cpu_pairs += k;
             } else {
@@ -7086,6 +7098,10 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     if (decode_like && async_promo && !cpu_list.empty()) enqueue_async_promos(l, cpu_list, bg_protect);
     if (!cjobs.empty()) {
         cpool->wait();
+        if (short_est > 0.0) {  // the batch time is exact when the host still found work, else an upper bound
+            const double ratio = 1e-6 * cpool->last_batch_us() / short_est;
+            if (cpool->last_batch_exact() || ratio < cpu_short_adj) cpu_short_adj = std::min(3.0, std::max(0.4, cpu_short_adj + 0.1 * (ratio - cpu_short_adj)));
+        }
         if (cpu_mapped && T <= 8) {
             std::memcpy(h_cpidx_m, cpair.data(), cpair.size() * 4);
             ncx::launch_scatter_rows(d_ycpu_m, d_cpidx_m, (int)cjobs.size(), xs.y, st);

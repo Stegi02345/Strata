@@ -497,8 +497,10 @@ struct NcxCpuExpertPool::Impl {
         }
     }
     bool pending = false;  // a submitted batch not yet waited for
+    bool exact = true;     // the last batch still ran when wait() was called
     void finish() {
         if (trace) tr_join = us_now();
+        exact = done.load(std::memory_order_acquire) != total_items;
         work();
         for (unsigned w = 0; done.load(std::memory_order_acquire) != total_items;) wait_backoff(w);
         t_done = std::chrono::steady_clock::now();
@@ -534,6 +536,7 @@ NcxCpuExpertPool::~NcxCpuExpertPool() {
 
 int NcxCpuExpertPool::threads() const { return p_->nthreads; }
 double NcxCpuExpertPool::last_batch_us() const { return std::chrono::duration<double, std::micro>(p_->t_done - p_->t_sub).count(); }
+bool NcxCpuExpertPool::last_batch_exact() const { return p_->exact; }
 const char* NcxCpuExpertPool::isa() const { return p_->isa_name; }
 
 bool NcxCpuExpertPool::force_isa(const char* name) {
