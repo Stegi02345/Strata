@@ -29,6 +29,9 @@ struct NativeGeom {
 
 /// enabled() (STRATA_PF_FUSED=1 on sm_80+), and the kernels cover this gate/up and down pair on this device.
 bool native_supported(int gu_type, int d_type);
+/// true when experts_native() of a plain Batch writes this pair's down rows as FP16 whenever it is asked to (want_dm16), so a
+/// caller may give it a buffer of that size (STRATA_PF_HALF_BUFS & 2).  The K-quant downs of Qwen4's packs on CUDA; false elsewhere.
+bool native_dm16(int gu_type, int d_type);
 
 /// AMD-Q: true when the gfx12 build also takes the IQ2_S and IQ4_XS gate/up layers on the fused kernels (Linux; OPT-IN: STRATA_PF_FUSED_IQ2S=1; STRATA_PF_FUSED=0 turns all fused kernels off).
 /// prefill.cpp picks the CPU share's limit from it (share_rules::gfx12_share_limit).
