@@ -1179,6 +1179,11 @@ static int run_serve_ncx(Engine& e, int tmax, bool prefix_cache, int max_ckpts, 
     uint64_t gen_seq = 0;
     for (;;) {
         std::string line;
+        while (e.late_busy()) {  // idle: put the rest of the experts back that made room for the last prefill, until a command arrives
+            { std::lock_guard<std::mutex> lk(q.mu); if (!q.cmds.empty() || q.eof) break; }
+            e.late_step(-1, 8);
+            CK(cudaStreamSynchronize(e.stc));
+        }
         {
             std::unique_lock<std::mutex> lk(q.mu);
             if (q.cmds.empty() && !q.eof && batch.running) {
