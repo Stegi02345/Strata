@@ -1083,7 +1083,8 @@ struct Engine {
     void learn_merge();
     void refill_from_prompt(std::vector<int>& r_gs, std::vector<int>& r_slots);
     void refill_begin_decode();
-    void fetch_experts_batch(const int* gs, const int* slots, int count, cudaStream_t cs);
+    void fetch_experts_batch(const int* gs, const int* slots, int count, cudaStream_t cs, int part = 0);  // part 1: only the pinned slabs (never blocks the host), 2: only the slabs that pass through the staging ring, 0: all
+    static bool pp_late_copy();  // NCX_PP_LATE_COPY
     void fetch_prefill_readahead_gs(const int* gs, const int* slots, int count, cudaStream_t cs);
     bool prefill_super_chunks(const int* ids, const std::vector<SuperChunk>& chunks, bool want_last_logits,
                               std::vector<std::vector<uint8_t>>* ckpt_blobs = nullptr,
@@ -5741,7 +5742,20 @@ void Engine::fetch_prefill_readahead_gs(const int* gs, const int* slots, int cou
     }
 }
 
-void Engine::fetch_experts_batch(const int* gs, const int* slots, int count, cudaStream_t cs) {
+// NCX_PP_LATE_COPY (default 1, 0 = off): staged expert groups of a prefill. Loading a group can block the host: its unpinned slabs pass through the small pinned staging ring, and a
+// ring slot is free again only after its copy, which waits until the card has finished the group that used the same half. So the compute of a loaded group is queued before the next
+// load starts, and the queued work is handed to the card around every load: Windows collects it otherwise, and copies and compute end up one after the other.
+bool Engine::pp_late_copy() {
+    static const bool on = [] {
+        const char* v = std::getenv("NCX_PP_LATE_COPY");
+        const bool o = !v || std::atoi(v) != 0;
+        if (o) std::fprintf(stderr, "[pp-pool] staged expert groups: compute is queued before the next load can block the host (NCX_PP_LATE_COPY)\n");
+        return o;
+    }();
+    return on;
+}
+
+void Engine::fetch_experts_batch(const int* gs, const int* slots, int count, cudaStream_t cs, int part) {
     if (count <= 0) return;
     if (!cs) cs = st;
     std::vector<void*> dsts;
@@ -5756,6 +5770,7 @@ void Engine::fetch_experts_batch(const int* gs, const int* slots, int count, cud
         pp_note_stg_slot(slot);
         const ncx::Expert& x = pack.experts[(size_t)g];
         if (tier.pin_off[(size_t)g] >= 0) {
+            if (part == 2) continue;
             dsts.push_back(tier.d_pool + tier.slot_off[(size_t)slot]);
             srcs.push_back(tier.h_pin + tier.pin_off[(size_t)g]);
             sizes.push_back(x.bytes);
@@ -5787,7 +5802,7 @@ void Engine::fetch_experts_batch(const int* gs, const int* slots, int count, cud
             }
         }
     }
-    if (!unpin_gs.empty()) {
+    if (part != 1 && !unpin_gs.empty()) {
         // P15: use 4-worker parallel host read-ahead for unpinned (pageable/PACK) experts in super-batches & pp_end refill.
         if (pp_readahead && unpin_gs.size() > 1) {
             fetch_prefill_readahead_gs(unpin_gs.data(), unpin_slots.data(), (int)unpin_gs.size(), cs);
@@ -5835,21 +5850,35 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
     static const bool nocopy = std::getenv("NCX_PP_NOCOPY") != nullptr;
     const int n_stg = (int)pp_stg_groups.size();
     int next_stg = 0;
+    // NCX_PP_LATE_COPY: only the pinned slabs of group i+1 are queued right behind the compute of group i; the unpinned ones follow just before the compute of group i+1, so the host
+    // only ever waits while the card still has work (across a layer border: the tail of this layer, the mixer and the resident experts of the next one).
+    const bool late = pp_late_copy();
+    bool head_done = false;  // late: the wait and the pinned slabs of group next_stg are already queued
+    auto issue_head = [&]() {
+        (void)cudaStreamQuery(st);  // hand the queued work to the card now
+        if (next_stg >= n_stg) return;
+        const PPStgGroup& grp = pp_stg_groups[(size_t)next_stg];
+        if (next_stg >= 2 || pp_super_had_prev) CK(cudaStreamWaitEvent(stc, ev_comp[grp.half], 0));  // the compute of group next_stg-2 has finished reading this half
+        if (!nocopy) fetch_experts_batch(grp.gs.data(), grp.slots.data(), (int)grp.gs.size(), stc, 1);
+        head_done = true;
+        (void)cudaStreamQuery(stc);
+    };
     auto issue_stg = [&]() {
         if (next_stg >= n_stg) return;
         const int gi = next_stg++;
         const PPStgGroup& grp = pp_stg_groups[(size_t)gi];
         const int h = grp.half;
-        if (gi >= 2 || pp_super_had_prev) CK(cudaStreamWaitEvent(stc, ev_comp[h], 0));
-        if (!nocopy) fetch_experts_batch(grp.gs.data(), grp.slots.data(), (int)grp.gs.size(), stc);
+        if (!head_done && (gi >= 2 || pp_super_had_prev)) CK(cudaStreamWaitEvent(stc, ev_comp[h], 0));
+        if (!nocopy) fetch_experts_batch(grp.gs.data(), grp.slots.data(), (int)grp.gs.size(), stc, head_done ? 2 : 0);
+        head_done = false;
         for (int s : grp.slots) if (s + 1 > pp_stg_used_hi) pp_stg_used_hi = s + 1;
         tier.misses += grp.gs.size();
         tier.scratch_fetch += grp.gs.size();
         CK(cudaEventRecord(ev_cp[h], stc));
     };
 #if !defined(STRATA_USE_HIP)
-    issue_stg();
-    issue_stg();
+    if (late) issue_head();
+    else { issue_stg(); issue_stg(); }
 #endif
     if (layer_cb && !ev_super_ly[0]) {
         CK(cudaEventCreateWithFlags(&ev_super_ly[0], cudaEventDisableTiming));
@@ -5999,7 +6028,7 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
         }
         pmark("super_res");
 #if defined(STRATA_USE_HIP)
-        if (next_stg == 0) { issue_stg(); issue_stg(); }
+        if (next_stg == 0 && !late) { issue_stg(); issue_stg(); }
 #endif
         const int g0 = pp_layer_g0[(size_t)l.moe_slot];
         const int gn = pp_layer_gn[(size_t)l.moe_slot];
@@ -6042,7 +6071,8 @@ bool Engine::prefill_super_chunks(const int* ids, const std::vector<SuperChunk>&
                                                      Tc, TOPK, d_lm_zacc + (size_t)off * LAT, false, st);
             }
             CK(cudaEventRecord(ev_comp[h], st));
-            issue_stg();  // inter-layer prefetch: immediately queues gi+2 (next group of this layer or layer l+1)
+            if (late) issue_head();
+            else issue_stg();  // inter-layer prefetch: immediately queues gi+2 (next group of this layer or layer l+1)
         }
         ncx::set_expert_tab_count(0);
         if ((size_t)NEXP > off_cnt) tier.hits += (size_t)NEXP - off_cnt;
@@ -6802,6 +6832,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     auto run_group = [&](const std::vector<int>& experts) { pool_group(experts, by_e, base_g, T); };
     // sp-pp-pool: a prefill chunk issues the copies of its first two groups of missing experts BEFORE anything else is launched (they run on the copy engine while the mixer / the resident experts compute)
     const bool pf_pipe = !decode_like && pool_overlap && tier.nscratch >= 2 && !missing.empty();
+    const bool pf_late = pf_pipe && pp_late_copy();
     const int pf_half = pf_pipe ? tier.nscratch / 2 : 0, pf_sbase = tier.nslots - tier.nscratch;
     size_t pf_next = 0;
     int pf_gi = 0;
@@ -6809,6 +6840,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
     auto pf_issue = [&]() {  // copy group pf_gi (half pf_gi & 1 of the scratch region) on the copy stream
         const int h = pf_gi & 1;
         if (pf_next >= missing.size()) { pf_grp[h].clear(); ++pf_gi; return; }
+        if (pf_late) (void)cudaStreamQuery(st);  // hand the queued work to the card before the load can block the host
         if (pf_gi >= 2) CK(cudaStreamWaitEvent(stc, ev_comp[h], 0));  // the compute of group pf_gi-2 has finished reading this half
         pf_grp[h].clear();
         static const bool nocopy = std::getenv("NCX_PP_NOCOPY") != nullptr;  // timing probe only (wrong tokens): the prefill expert uploads are skipped = the compute-only bound
@@ -6841,10 +6873,11 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
             pf_grp[h].push_back(e);
         }
         CK(cudaEventRecord(ev_cp[h], stc));
+        if (pf_late) (void)cudaStreamQuery(stc);
         ++pf_gi;
     };
 #if !defined(STRATA_USE_HIP)
-    if (pf_pipe) { pf_issue(); if (cpu_list.empty()) pf_issue(); }  // with CPU experts: the second group is queued after their start
+    if (pf_pipe) { pf_issue(); if (cpu_list.empty() && !pf_late) pf_issue(); }  // with CPU experts: the second group is queued after their start; pf_late: after the resident group
 #endif
     // resident experts first: no copies
     if (!resident.empty()) {
@@ -7144,7 +7177,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
                 }
             }
             ++gdone;
-            if (pf_next < missing.size()) pf_issue();  // refills the half that group gdone-1 just released (the copy waits for its compute event)
+            if (pf_next < missing.size() && !(pf_late && pf_gi > gdone)) pf_issue();  // refills the half that group gdone-1 (pf_late: gdone-2) just released (the copy waits for its compute event)
         }
         missing.clear();
     }
