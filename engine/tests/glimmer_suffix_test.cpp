@@ -634,6 +634,29 @@ void test_boundaries_and_failure_safety() {
     assert(p1.width == 1 && p1.ids.size() == 1 && p1.ids[0] == 6);
 }
 
+// Adaptive verify width: wide while copies run long, narrow after short runs, never above the match limit.
+void test_suffix_width_policy() {
+    strata::glimmer::SuffixWidthPolicy p;
+    p.reset();
+    assert(p.pick(16, 63) == 16 && p.pick(8, 7) == 8 && p.pick(2, 1) == 2); // narrow matches are never changed
+    assert(p.pick(64, 63) == 64 && p.pick(32, 31) == 32);                   // undisturbed copy starts wide
+    for (int i = 0; i < 20; ++i) p.note_round(64, 63);
+    assert(p.pick(64, 63) == 64);                                          // and stays wide
+    p.reset();
+    for (int i = 0; i < 8; ++i) p.note_round(64, 2);
+    assert(p.pick(64, 63) == 16);                                          // short runs: 16 is cheaper
+    for (int i = 0; i < 4; ++i) p.note_round(16, 15);
+    const int w = p.pick(64, 63);                                          // run longer than all recent ones
+    assert(w == 64);
+    p.note_single();                                                       // closes the run of 64 tokens
+    for (int i = 0; i < 8; ++i) {
+        for (int k = 0; k < 12; ++k) p.note_round(16, 15);
+        p.note_single();
+    }
+    assert(p.pick(64, 63) == 64);                                          // long runs again: back to 64
+    assert(p.pick(64, 20) <= 32);                                          // little text left in the source
+}
+
 } // namespace
 
 int main() {
@@ -650,6 +673,7 @@ int main() {
     test_diff_shadow_view();
     test_line_number_strip_shadow();
     test_boundaries_and_failure_safety();
+    test_suffix_width_policy();
     std::printf("glimmer_suffix_test: ALL PASSED\n");
     return 0;
 }

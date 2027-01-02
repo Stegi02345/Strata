@@ -10275,6 +10275,9 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
         impl_->suffix.reset(suf_seed, tok);
     }
 
+    SuffixWidthPolicy width_policy;
+    width_policy.reset();
+
     auto emit_one_width1 = [&](bool capture_taps) -> bool {
         impl_->ensure_kv_mapped(pos + 1);
         impl_->forward_target(&tok, 1, pos,
@@ -10300,6 +10303,7 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
                 next_tok = impl_->next_token(0, opts, rng);
             }
         }
+        width_policy.note_single();
         ++pos;
         tok = next_tok;
         generated.push_back(tok);
@@ -10620,6 +10624,7 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
             } else if (sp.has_draft()) {
                 W = SuffixDrafter::adaptive_width(1 + sp.draft_len, std::min(max_allowed_width, 16));
             }
+            if (impl_->flags.suffix_adapt && W > 16) W = width_policy.pick(W, sp.draft_len);
             if (W < 2) {
                 impl_->suffix.tick_dflash_round();
                 if (!emit_one_width1(/*capture_taps=*/false)) break;
@@ -10661,6 +10666,7 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
             }
 
             stats.suffix_accepted += accepted;
+            width_policy.note_round(W, accepted);
             const int commit_n = accepted + 1;
             pos += commit_n;
 

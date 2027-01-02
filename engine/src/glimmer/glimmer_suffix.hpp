@@ -948,6 +948,70 @@ struct SuffixPeekResult {
     explicit operator bool() const noexcept { return has_draft(); }
 };
 
+// Chooses the wide verify width (16 / 32 / 64) from the lengths of the most recent accepted copy runs.
+// A run ends at the first rejected token. Cost ratios: verify step times measured on sm_86 (16: 27.5 ms, 32: 48 ms,
+// 64: 89 ms). Verification stays exact for every width, only the amount of discarded work changes.
+struct SuffixWidthPolicy {
+    static constexpr int kWindow = 8;
+    static constexpr int kLongRun = 200; // optimistic prior: undisturbed copies start wide
+
+    void reset() noexcept {
+        runs_[0] = kLongRun;
+        count_ = 1;
+        head_ = 1;
+        current_ = 0;
+    }
+
+    // max_width: width the match itself would allow; draft_len: proposed tokens without the anchor.
+    int pick(int max_width, int draft_len) const noexcept {
+        if (max_width <= 16) return max_width;
+        static constexpr int kWidths[3] = {16, 32, 64};
+        static constexpr double kCost[3] = {27.5, 48.0, 89.0};
+        int best = 16;
+        double best_cost = 1e300;
+        for (int k = 0; k < 3; ++k) {
+            const int w = kWidths[k];
+            if (w > max_width) break;
+            const int cap = std::min(w, draft_len + 1);
+            double sum = 0.0;
+            int n = 0;
+            for (int i = 0; i < count_; ++i) {
+                const int rest = runs_[i] - current_;
+                if (rest <= 0) continue;
+                sum += std::min(cap, rest);
+                ++n;
+            }
+            const double gain = (n > 0) ? (sum / n) : static_cast<double>(cap);
+            const double c = kCost[k] / gain;
+            if (c < best_cost) {
+                best_cost = c;
+                best = w;
+            }
+        }
+        return best;
+    }
+
+    void note_round(int width, int accepted) noexcept {
+        current_ += accepted + 1;
+        if (accepted < width - 1) end_run();
+    }
+    void note_single() noexcept {
+        if (current_ > 0) end_run();
+    }
+
+private:
+    void end_run() noexcept {
+        runs_[head_ % kWindow] = current_;
+        head_ = (head_ + 1) % kWindow;
+        count_ = std::min(count_ + 1, kWindow);
+        current_ = 0;
+    }
+    int runs_[kWindow] = {kLongRun};
+    int count_ = 1;
+    int head_ = 1;
+    int current_ = 0;
+};
+
 class SuffixDrafter {
 public:
     static constexpr int kMinMatch = 4;
