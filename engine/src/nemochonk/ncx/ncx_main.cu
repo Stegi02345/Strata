@@ -419,6 +419,7 @@ public:
         done_cv.wait(lock, [&] { return j->done; });
         return j->ok;
     }
+    bool ready(Job* j) { std::lock_guard<std::mutex> lock(mu); return j->done; }
 private:
     void run() {
         for (;;) {
@@ -487,6 +488,7 @@ struct Engine {
     ~Engine() {
         if (cpool) cpool.reset();
         if (pp_read_pool) pp_read_pool.reset();
+        late_pool.reset();
         if (stc) (void)cudaStreamSynchronize(stc);
         if (st2) (void)cudaStreamSynchronize(st2);
         if (st3) (void)cudaStreamSynchronize(st3);
@@ -2285,6 +2287,22 @@ struct Engine {
     size_t promo_i = 0;
     int promo_adm = 0;
     bool promo_resume = false;
+    // NCX_PP_LATE=<n> (0 = off): the answer starts before the slots a prefill borrowed are refilled. pp_end() leaves the overwritten slots empty, the CPU computes their
+    // experts like any other missing one, and while the host waits for the router ids of a MoE layer it puts up to n of them back on the copy stream, the most used first.
+    // Experts from pageable RAM pass through pinned buffers of their own, filled by one helper thread. serve finishes the rest as soon as it is idle.
+    struct LateStage { PPReadPool::Job job; uint8_t* buf = nullptr; cudaEvent_t ev = nullptr; int g = -1; bool sent = false; };
+    int pp_late = std::getenv("NCX_PP_LATE") ? std::min(16, std::max(0, std::atoi(std::getenv("NCX_PP_LATE")))) : 0;
+    std::vector<int> late_g, late_free;  // experts that wait, slots that are empty
+    LateStage late_st[4];
+    std::unique_ptr<PPReadPool> late_pool;
+    int late_n0 = 0, late_back = 0, late_rows = 0;
+    bool late_busy() const {
+        if (pp_on) return false;  // the empty slots may be part of a borrowed region
+        for (const LateStage& q : late_st) if (q.g >= 0 && !q.sent) return true;
+        return !late_g.empty();
+    }
+    void late_init();
+    void late_step(int cur, int n);  // cur: the MoE layer that is queued but not classified yet (-1 = none)
     // NCX_LEND=<scratch slots kept> (0 = off): while single tokens are decoded, the scratch slots only a prefill needs serve as extra hot slots.
     // They are inserted behind the last active hot slot with the pool's own mix of sizes and leave again before anything that sizes or uses the scratch region.
     int lend_keep = std::getenv("NCX_LEND") ? std::atoi(std::getenv("NCX_LEND")) : 0;
@@ -4601,6 +4619,7 @@ void Engine::setup_experts() {
     promo_pending.assign(n_moe_layers, 0);
     for (size_t sl = 0; sl < n_moe_layers; ++sl) CK(cudaEventCreateWithFlags(&ev_promo[sl], cudaEventDisableTiming));
     slot_promo_gen.assign((size_t)tier.nslots, 0);
+    late_init();
     if (early_on && !peer) {
         d_tab_all = dalloc<ncx::ExpDesc>(total_experts);
 #if !defined(STRATA_USE_HIP)
@@ -5501,6 +5520,11 @@ void Engine::pp_end() {
         const size_t shi = slo + tier.slot_cap[(size_t)v.slot];
         const bool hit_stg = (stg_written_hi > stg_written_lo) && (slo < stg_written_hi && shi > stg_written_lo);
         const bool hit_arena = (slo < pp_arena_hi && shi > pp_arena_lo);
+        if ((hit_stg || hit_arena) && pp_late > 0 && source_home(v.g) != HOME_PACK) {  // comes back during the answer (late_step)
+            late_g.push_back(v.g);
+            late_free.push_back(v.slot);
+            continue;
+        }
         if (hit_stg || hit_arena) {
             r_gs.push_back(v.g);
             r_slots.push_back(v.slot);
@@ -5524,11 +5548,111 @@ void Engine::pp_end() {
     pp_t_end = now_s();
     std::fprintf(stderr, "[pp-pool] restored %zu experts (%zu reused untouched, zero copy), %.0f ms issue (prefill %.2fs since begin)\n",
                  r_gs.size(), reused_untouched, 1e3 * (now_s() - t0), pp_t_end - pp_t_begin);
+    if (!late_g.empty()) {
+        late_n0 = (int)late_g.size(); late_back = late_rows = 0;
+        std::fprintf(stderr, "[pp-pool] late restore: %d experts come back during the answer (%d from pageable RAM)\n", late_n0,
+                     (int)std::count_if(late_g.begin(), late_g.end(), [&](int g) { return source_home(g) == HOME_PAGEABLE; }));
+    }
     std::fprintf(stderr, "[pp-pool] PCIe during the prefill: %.2f GiB of expert slabs uploaded in %.2fs = %.2f GiB/s (%.2f GB/s) average, %ld expert copies\n",
                  pf_gib, pf_s, pf_s > 0 ? pf_gib / pf_s : 0.0, pf_s > 0 ? pf_gib * 1.073741824 / pf_s : 0.0, (long)tier.misses - pp_miss0);
     pp_ev.clear();
     vlru.rebuild(tier.nhot_active, tier.slot_cap, tier.slot_g, tier.last);
     if (sm120_overlap_on) sm120_overlap_dirty = true;
+}
+
+void Engine::late_init() {
+    if (pp_late <= 0) return;
+    bool ok = !tier.full && !peer && async_promo && cpool && fs_ids && !opt(256) && rh.empty();
+    uint8_t* b = nullptr;
+    if (ok && cudaMallocHost(&b, std::size(late_st) * tier.slot_bytes) != cudaSuccess) { (void)cudaGetLastError(); ok = false; }
+    for (size_t i = 0; ok && i < std::size(late_st); ++i) {
+        late_st[i].buf = b + i * tier.slot_bytes;
+        CK(cudaEventCreateWithFlags(&late_st[i].ev, cudaEventDisableTiming));
+    }
+    if (ok) late_pool.reset(new PPReadPool(1));
+    else pp_late = 0;
+    std::fprintf(stderr, "[pp-pool] late restore of borrowed slots: %s (NCX_PP_LATE=%d copies per MoE layer)\n", ok ? "on" : "not possible here, off", pp_late);
+}
+
+void Engine::late_step(int cur, int n) {
+    if (!late_busy()) return;
+    if (cur == 0) ++late_rows;
+    const int nm = (int)promo_pending.size();
+    auto slot_for = [&](uint32_t need) -> int {  // an empty slot of exactly this size, else a larger one; slots taken by a promotion or by KV growth drop out
+        int at = -1;
+        for (int i = (int)late_free.size() - 1; i >= 0; --i) {
+            const int s = late_free[(size_t)i];
+            if (s >= tier.nhot_active || tier.slot_g[(size_t)s] >= 0) {
+                late_free[(size_t)i] = late_free.back(); late_free.pop_back();
+                if (at == (int)late_free.size()) at = i;
+                continue;
+            }
+            const uint32_t cap = tier.slot_cap[(size_t)s];
+            if (cap == need) { at = i; break; }
+            if (cap > need && at < 0) at = i;
+        }
+        if (at < 0) return -1;
+        const int s = late_free[(size_t)at];
+        late_free[(size_t)at] = late_free.back(); late_free.pop_back();
+        return s;
+    };
+    bool any = false;
+    auto put = [&](int g, const uint8_t* src) -> bool {
+        const int s = tier.res[(size_t)g] >= 0 ? -1 : slot_for(pack.experts[(size_t)g].bytes);
+        if (s < 0) return false;  // promoted meanwhile, or no slot left
+        const size_t m = (size_t)(g / NEXP);
+        expert_h2d(s, src, pack.experts[(size_t)g].bytes, stc);
+        CK(cudaEventRecord(ev_promo[m], stc));  // like a promotion: the next pass of that layer waits for the copy, then its table names the slot
+        promo_pending[m] = 1;
+        tab_dirty[m] = 1;
+        tier.res[(size_t)g] = s;
+        tier.slot_g[(size_t)s] = g;
+        tier.last[(size_t)s] = tier.clock++;
+        tier.miss_heat[(size_t)g] = 0;
+        slot_promo_gen[(size_t)s] = promo_gen;
+        vlru.touch(s, g);
+        ++late_back; --n;
+        return any = true;
+    };
+    for (LateStage& q : late_st) {
+        if (q.g < 0) continue;
+        if (q.sent) { if (cudaEventQuery(q.ev) == cudaSuccess) q.g = -1; }
+        else if (q.g / NEXP != cur && late_pool->ready(&q.job)) {
+            if (put(q.g, q.buf)) { CK(cudaEventRecord(q.ev, stc)); q.sent = true; }
+            else q.g = -1;
+        }
+    }
+    if (late_free.empty()) late_g.clear();  // promotions took the last slots
+    while (n > 0 && !late_g.empty()) {
+        LateStage* fr = nullptr;
+        for (LateStage& q : late_st) if (q.g < 0) { fr = &q; break; }
+        int best = -1;
+        for (size_t i = 0; i < late_g.size();) {
+            const int g = late_g[i];
+            if (tier.res[(size_t)g] >= 0) { late_g[i] = late_g.back(); late_g.pop_back(); continue; }
+            const int d = g / NEXP - cur;
+            if ((cur < 0 || (d < 0 ? d + nm : d) >= 3) && (fr || source_home(g) == HOME_PINNED) &&  // not the layers that run next
+                (best < 0 || tier.heat[(size_t)g] > tier.heat[(size_t)late_g[(size_t)best]])) best = (int)i;
+            ++i;
+        }
+        if (best < 0) break;
+        const int g = late_g[(size_t)best];
+        late_g[(size_t)best] = late_g.back(); late_g.pop_back();
+        if (source_home(g) == HOME_PINNED) { (void)put(g, tier.h_pin + tier.pin_off[(size_t)g]); continue; }
+        fr->g = g; fr->sent = false;
+        fr->job = PPReadPool::Job{};
+        fr->job.src = tier.h_pageable.data() + tier.pageable_off[(size_t)g];
+        fr->job.dst = fr->buf;
+        fr->job.bytes = pack.experts[(size_t)g].bytes;
+        late_pool->submit(&fr->job);
+    }
+    if (any) (void)cudaStreamQuery(stc);  // Windows: hand the copies to the card now
+    if (late_busy()) return;
+    int empty = 0;
+    for (int s : late_free) empty += s < tier.nhot_active && tier.slot_g[(size_t)s] < 0;
+    std::fprintf(stderr, "[pp-pool] late restore: done after %.0f ms, %d passes: %d of %d experts copied back, %d slots still empty, the others went to promoted experts\n",
+                 1e3 * (now_s() - pp_t_end), late_rows, late_back, late_n0, empty);
+    late_free.clear();
 }
 
 bool Engine::ensure_stage() {
@@ -6267,6 +6391,7 @@ int Engine::enqueue_async_promos(Layer& l, const std::vector<int>& candidates, s
         const int g = base_g + e;
         if (tier.res[(size_t)g] >= 0) continue;
         if (tier.heat[(size_t)g] < admit_heat && tier.miss_heat[(size_t)g] < 2) continue;
+        if (pp_late > 0 && late_busy() && source_home(g) == HOME_PAGEABLE) continue;  // the helper thread of late_step brings it without a host copy on this thread
         const uint32_t bytes_g = pack.experts[(size_t)g].bytes;
         const int s = pick_victim_heat(protect, bytes_g);
         if (s < 0) continue;
@@ -6506,6 +6631,7 @@ void Engine::run_moe_pool(Layer& l, int T, int phase) {
         } else {
         (void)cudaStreamQuery(st);  // Windows: hand the queued work to the card
         ahead_finish();
+        if (pp_late > 0) late_step(l.moe_slot, pp_late);
         const volatile uint32_t* f = (const volatile uint32_t*)fs_host;
         const double t0 = now_s();
         for (unsigned n = 1; *f != fs_ids_seq; ++n) {
